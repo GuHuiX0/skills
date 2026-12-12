@@ -1,0 +1,85 @@
+Searched "packages/coding-agent/src" directory tree files badlogic pi-mono github
+Searched "packages/agent/src" OR "packages/ai/src" files badlogic pi-mono github
+
+If I were refactoring `pi-mono` in TypeScript into a personal, Google-only coding agent, I wouldn't "clean up the monorepo"—I would **dissolve the monorepo** and strip out every abstraction that only exists for npm library publishing or third-party users.
+
+Here is the exact refactor I'd do, in order of impact.
+
+---
+
+### 1. Delete the 4-Package Monorepo; Depend on `@mariozechner/pi-tui` as a Library
+
+Right now, building from source forces you through workspace linking and cross-package build order across `packages/ai`, `packages/agent`, `packages/tui`, and `packages/coding-agent`.
+
+- **Keep `@mariozechner/pi-tui` as a normal npm dependency**—do *not* vendor or build it from source. You get its battle-tested differential renderer and upstream bug fixes for free, with zero renderer code in your repo.
+- Collapse everything else into **one flat `package.json`** with **two dependencies**: `@mariozechner/pi-tui` and `@google/genai`.
+- Run TypeScript directly (via **Bun** or **Node's native TS execution**) so there is no `tsc` build step or `dist/` directory during development.
+
+---
+
+### 2. Delete `packages/ai` (`pi-ai`) Completely
+
+`pi-ai` exists to normalize 40+ providers (`openai-completions.ts`, `anthropic.ts`, `models.generated.ts`, OAuth flows, pricing catalogs, custom `EventStream` wrappers).
+
+- Replace the entire package with a **~150 LOC `src/gemini.ts`** calling Google's official `@google/genai` SDK directly.
+- Delete `model-resolver.ts` and the generated model catalog—hardcode or read from config the 2–3 Gemini models you actually switch between.
+- Use Gemini's native `Content` objects as your conversation history type directly (zero message-format translation, and `thoughtSignature` preservation comes for free).
+
+---
+
+### 3. Collapse the 4-Layer Control Flow Into One Linear Loop
+
+In upstream `pi-mono`, one user turn bounces through:
+```text
+InteractiveMode -> AgentSession -> ExtensionRunner -> Agent (pi-agent-core) -> agentLoop() -> pi-ai EventStream -> back up every layer
+```
+That indirection only exists because `pi-agent-core` is published separately from `pi-coding-agent` and must support third-party extensions.
+
+- **Merge `Agent` + `agent-loop.ts` + `AgentSession` into one `src/agent.ts` (~250 LOC):** one class / `runTurn()` holding `history`, `AbortController`, `tools`, and one flat `onEvent(ev)` callback.
+- **Delete `core/extensions/` (`loader.ts`, `runner.ts`, `types.ts`) completely.** A dynamic extension loader only makes sense when users *cannot* edit the source code. When you own the repo, "hooks" are just plain TypeScript functions called directly in `agent.ts` (e.g., `beforeToolCall()`), with full static types and zero runtime loader magic.
+
+---
+
+### 4. Cut Unused Product Surface From `coding-agent`
+
+Delete everything you don't actively use:
+- **Delete:** `modes/rpc/`, `modes/print/`, `core/sdk.ts`, `telemetry.ts`, HTML export, `config-selector.ts`, and `skills.ts` / `prompt-templates.ts` (if you want reusable prompts later, loading `.md` files from a folder is ~20 LOC, not a subsystem).
+- **Flatten `session-manager.ts`:** Unless you genuinely use tree-branching sessions, replace it with an ~80 LOC linear append-only JSONL file of raw Gemini `Content` turns (and implement `/fork` as a 10-line file copy if needed).
+- **Keep `core/tools/`** (`read`, `write`, `edit`, `bash`, `truncate`)—these are actually well-scoped and worth keeping, just rewrite their parameter definitions to match `@google/genai` schemas directly instead of going through TypeBox/conversion wrappers.
+- **Trim `modes/interactive/` -> `src/ui/`:** Keep the layout, streaming markdown, `custom-editor`, `tool-execution`, and `footer`, bind them directly to your single `Agent`, and rip out all `ExtensionUIContext` / dynamic widget / theme-manager plumbing.
+
+---
+
+### Resulting Codebase (~1,200–1,500 LOC Total)
+
+```text
+my-pi/                      # 1 package, 0 workspaces, 0 build step
+├── package.json            # deps: @mariozechner/pi-tui, @google/genai
+└── src/
+    ├── main.ts             # CLI flags + bootstrap (50 LOC)
+    ├── gemini.ts           # Thin @google/genai streaming + thinking + tool adapter (150 LOC)
+    ├── agent.ts            # Single linear loop + compaction + your direct hooks (250 LOC)
+    ├── session.ts          # Append-only JSONL history (80 LOC)
+    ├── tools.ts            # read, write, edit, bash + your custom tools (300 LOC)
+    └── ui/                 # Direct pi-tui frontend (400–600 LOC)
+        ├── app.ts          # Main-screen layout, streaming markdown, Ctrl+C abort
+        ├── editor.ts       # Multi-line input, history, slash commands
+        └── tool-box.ts     # Collapsible tool output rendering
+```
+
+---
+
+### The Honest Comparison Now
+
+Notice that **both** clean solutions have the exact same ~1,200 LOC flat architecture—no monorepo, no RPC bridge, no `pi-ai`, no extension host:
+
+| | Flat TypeScript Refactor | Flat Pure-Go Rewrite |
+|---|---|---|
+| **Core logic (`agent` + `tools` + `gemini`)** | ~800 LOC TS (`@google/genai`) | ~900 LOC Go (`google.golang.org/genai`) |
+| **UI** | `@mariozechner/pi-tui` in-process (exact Pi rendering) | Bubble Tea v2 / Streaming REPL / Embedded Web UI |
+| **Build & hack loop** | `bun src/main.ts` (instant, 0 build step) | `go build .` (~1s, single native binary) |
+| **When to pick it** | You want **`pi-tui`'s exact rendering** with minimum effort | You strongly prefer **writing & maintaining Go** |
+
+The only option that really loses is mixing both (Go backend + `pi-tui` over RPC), because that brings back the exact fragmented flow you dislike.
+
+Between **Flat TS (keeping `pi-tui` directly)** and **Flat Go (dropping `pi-tui`)**, which one sounds cleaner to live in every day?
