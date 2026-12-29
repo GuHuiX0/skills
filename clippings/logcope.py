@@ -4552,16 +4552,17 @@ def fit_command(text: str, room: int) -> str:
     return elide_text(text, room) if text_width(what) < room else elide_text(what, room, 23)
 
 
-def command_row(records: list[CommandRecord], w: int) -> list[tuple[str, str]]:
-    """The last of the oc commands a key press has started, and how it ended."""
+def command_rows(records: list[CommandRecord], w: int) -> list[list[tuple[str, str]]]:
+    """The last of the oc commands a key press has started, never shortened, and how it ended."""
     last = records[-1]
     more = f"+{len(records) - 1} more  " if len(records) > 1 else ""
     end = f"  {more}{last.took + '  ' if last.took else ''}{last.result} "
-    room = max(8, w - 4 - text_width(end))
-    text = last.text(("--context=",))
-    if text_width(text) > room:
-        text = fit_command(last.brief, room)
-    return [(" $ ", "accent"), (text, "text"), (" " * (room - text_width(text)), "text"), (end, result_style(last.result))]
+    lines = [line.rstrip() for line in wrap_text(last.text(), max(20, w - 4))]
+    if 3 + text_width(lines[-1]) + len(end) > w:
+        lines.append("")
+    rows = [[(" $ " if i == 0 else "   ", "accent"), (line, "text")] for i, line in enumerate(lines)]
+    rows[-1] += [(" " * (w - 3 - text_width(lines[-1]) - len(end)), "text"), (end, result_style(last.result))]
+    return rows
 
 
 def command_details(record: CommandRecord) -> str:
@@ -5495,6 +5496,7 @@ class LogView:
         self.changed = True
         self._news = False  # lines have come in that are not on screen yet
         self._next_update = 0.0
+        self._strip_height = (0, 1)  # window width, rows
         self.search_bar: InlineInput | None = None
 
     def close(self) -> None:
@@ -5704,7 +5706,7 @@ class LogView:
         """Width of each optional column, 0 when hidden. The header and the rows both use this."""
         labels = [len(label) for label, _ in self.pod_tags.values()]
         return {
-            "src": min(22, max(3, *labels)) if len(labels) > 1 else 18 if w >= 112 else 0,
+            "src": min(22, max(3, *labels)) if len(labels) > 1 else 0,  # the top line names a single pod
             "logger": 22 if w >= 90 else 0,
             "trace": 8 if w >= 140 else 0,
         }
@@ -5723,10 +5725,7 @@ class LogView:
             (f" {e.level[:5]:<5} ", ON_BAR.get(level_style, level_style) if active else level_style),
         ]
         if cols["src"]:
-            if len(self.pod_tags) > 1:
-                src_name, src_style = self.pod_tags.get(pod, (pod, "muted"))
-            else:
-                src_name, src_style = e.fields.get("app") or pod, "muted"
+            src_name, src_style = self.pod_tags.get(pod, (pod, "muted"))
             cells.append((" " + elide_text(src_name, cols["src"], 5, pad=True), "dimbar" if active else src_style))
         if cols["logger"]:
             cells.append((" " + elide_text(event_location(e), 22, 15, pad=True), "dimbar" if active else "accent"))
@@ -5889,7 +5888,7 @@ class LogView:
 
         cols = self._columns(w)
         col_hdr = "  " + " TIME".ljust(14) + " LEVEL".ljust(7)
-        for key, title in (("src", " POD" if len(self.pod_tags) > 1 else " APP"), ("logger", " LOGGER : LINE"), ("trace", " TRACE")):
+        for key, title in (("src", " POD"), ("logger", " LOGGER : LINE"), ("trace", " TRACE")):
             if cols[key]:
                 col_hdr += title.ljust(cols[key] + 1)
         frame.append(one(col_hdr + " STK  MESSAGE", "colhead"))
@@ -5907,7 +5906,12 @@ class LogView:
             keys = ["Space pause", "g/G top/tail", "[ ] prev/next issue", "a context", "b/B bookmark", "m merge-sort", "y/T/Y copy", "! diag"]
             footer = [one("  " + fit_words(keys, w - 2), "muted")]
         footer += command_line
-        footer_rows = 2 + len(footer)
+        strip_rows = self._selected_rows(w, 4 if h >= 20 else 2)
+        # It may grow but not shrink again, or the list would jump while moving through it.
+        known = self._strip_height[1] if self._strip_height[0] == w else 1
+        self._strip_height = w, max(known, len(strip_rows))
+        strip_rows += [[]] * (self._strip_height[1] - len(strip_rows))
+        footer_rows = len(strip_rows) + len(footer)
         body_h = max(1, h - len(frame) - footer_rows)
         self.top = max(0, min(self.top, max(0, len(self.items) - body_h)))
         if not (self.top <= self.index < self.top + body_h):
@@ -5930,24 +5934,34 @@ class LogView:
 
         frame += [[]] * max(0, h - footer_rows - len(frame))
 
-        # Selected event quick-inspect strip (2 lines)
-        if self.items:
-            e = self.items[self.index]
-            pod, _, container = e.src.partition("/")
-            pod_style = self.pod_tags.get(pod, ("", "white"))[1]
-            strip = [(f" #{self.index + 1}/{len(self.items)} ", "tag"), (f" {elide_text(event_location(e), 28, 15)}  ", "white")]
-            room = w - sum(text_width(text) for text, _ in strip) - 5
-            name = e.src if text_width(e.src) <= room else elide_text(pod, max(20, room), 22)
-            strip += [("pod ", "muted"), (name + " ", pod_style)]
-            for label, value in (("trace", e.trace), ("biz", e.fields.get("bizId")), ("auth", e.fields.get("authId"))):
-                if value:
-                    strip += [(f" {label} ", "muted"), (value + "  ", "accent" if label == "trace" else "text")]
-            frame.append(strip)
-            frame.append(one("  " + elide_text(clean(e.cause or e.msg.split("\n", 1)[0]), w - 2), "WARN" if e.cause else "white"))
-        else:
-            frame.extend([[], []])
+        return frame + strip_rows + footer
 
-        return frame + footer
+    def _selected_rows(self, w: int, limit: int) -> list[list[tuple[str, str]]]:
+        """Where the selected event comes from. What does not fit in a line goes on in the next one."""
+        if not self.items:
+            return []
+        e = self.items[self.index]
+        pod_style = self.pod_tags.get(e.src.partition("/")[0], ("", "white"))[1]
+        rows: list[list[tuple[str, str]]] = [[(f" #{self.index + 1}/{len(self.items)} ", "tag")]]
+        used = text_width(rows[0][0][0])
+        for label, value, style in (
+            ("", event_location(e), "white"),
+            ("pod ", e.src, pod_style),
+            ("trace ", e.trace, "accent"),
+            ("biz ", e.fields.get("bizId"), "text"),
+            ("auth ", e.fields.get("authId"), "text"),
+        ):
+            if not value:
+                continue
+            if used + len(label) + text_width(value) + 2 > w:
+                if len(rows) == limit:
+                    break
+                rows.append([])
+                used = 0
+            value = elide_text(value, w - 2 - len(label), 22)
+            rows[-1] += [(" " + label, "muted"), (value + " ", style)]
+            used += len(label) + text_width(value) + 2
+        return rows
 
     def _inspect_event(self, term: Terminal, raw: bool = False) -> str | None:
         """Full-screen event inspector (MDC fields, Root Cause, Stacktrace, pretty JSON)."""
@@ -6873,10 +6887,10 @@ class App:
         self._draw(frame + footer)
 
     def _command_line(self) -> list[list[tuple[str, str]]]:
-        """The oc command behind the last key, if the window has a row to spare."""
+        """The oc command behind the last key, if the window has room to spare."""
         w, h = self.term.size()
         records = self.client.commands.last_step() if self.client and h >= 20 else []
-        return [command_row(records, w)] if records else []
+        return command_rows(records, w) if records else []
 
     def _draw(self, frame: list[list[tuple[str, str]]]) -> None:
         """Put the frame on the screen, with the ':' menu hanging below its input line."""
