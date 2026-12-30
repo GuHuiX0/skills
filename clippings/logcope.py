@@ -38,8 +38,8 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 from typing import Any, Callable
-from typing import Any, Callable, Iterable
-from typing import Any, Iterator
+from typing import Any, Callable, Iterable, Iterator
+from typing import Any, Callable, Iterator
 from typing import Iterable, Iterator
 from typing import Iterator
 
@@ -73,6 +73,7 @@ DEFAULT_PROD_PATTERNS: list[str] = [
 
 MAX_EVENT = 256 * 1024
 MAX_CHARS = 24 * 1024 * 1024
+FULL_EVENTS, FULL_CHARS = 200_000, 64 * 1024 * 1024  # a log file of 50 MB, the most OpenShift keeps, takes 500 MB here
 MAX_PODS = 20  # logs read at the same time; each pod needs an oc process of its own
 DEFAULT_REFRESH = 5.0
 WINDOWS = os.name == "nt"
@@ -101,6 +102,8 @@ VIEW_NAMES = (
 
 def clean(text: str) -> str:
     """Strip ANSI escape sequences and unsafe control/bidi characters."""
+    if text.isascii() and text.isprintable():
+        return text  # nearly every line of a log
     return UNSAFE.sub("", ANSI.sub("", text)).replace("\t", "    ")
 
 
@@ -126,6 +129,11 @@ def duration(s: str) -> str:
     return s
 
 
+def oc_duration(s: str) -> str:
+    """The same in hours: oc does not know days."""
+    return f"{int(s[:-1]) * 24}h" if s.endswith("d") else s
+
+
 def format_age(iso_ts: str | None, now: datetime.datetime | None = None) -> str:
     """Format an ISO-8601 UTC timestamp into compact k9s age (e.g. 12m, 3h, 5d)."""
     if not iso_ts:
@@ -141,16 +149,20 @@ def format_age(iso_ts: str | None, now: datetime.datetime | None = None) -> str:
         delta = max(0, int((ref - dt).total_seconds()))
     except ValueError:
         return "-"
-    if delta < 60:
-        return f"{delta}s"
-    if delta < 3600:
-        return f"{delta // 60}m"
-    if delta < 86400:
-        hours = delta // 3600
-        mins = (delta % 3600) // 60
+    return age_words(delta)
+
+
+def age_words(seconds: int) -> str:
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m"
+    if seconds < 86400:
+        hours = seconds // 3600
+        mins = (seconds % 3600) // 60
         return f"{hours}h{mins}m" if hours < 6 and mins else f"{hours}h"
-    days = delta // 86400
-    hours = (delta % 86400) // 3600
+    days = seconds // 86400
+    hours = (seconds % 86400) // 3600
     return f"{days}d{hours}h" if days < 7 and hours else f"{days}d"
 
 
@@ -285,7 +297,7 @@ def parse_options(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--since", type=duration, default="", help="history window for oc, e.g. 30m, 2h")
     p.add_argument("--previous", action="store_true", help="previous container snapshot")
     p.add_argument("--snapshot", action="store_true", help="do not follow oc logs")
-    p.add_argument("--limit", type=int, default=16000, help="retained events across all sources (default 16000)")
+    p.add_argument("--limit", type=int, help=f"retained events across all sources (default 16000, for --file {FULL_EVENTS})")
     p.add_argument("--search", "-S", default="", help="initial log search query")
     p.add_argument("--issues", action="store_true", help="start log view filtered to warnings/errors/exceptions")
     p.add_argument("--encoding", default="auto", help="file decoding (default UTF-8 or UTF-16 BOM)")
@@ -302,6 +314,8 @@ def parse_options(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--version", action="version", version=f"Logscope {VERSION}")
 
     opts = p.parse_args(argv)
+    if opts.limit is None:
+        opts.limit = FULL_EVENTS if opts.file else 16000
     if min(opts.tail, opts.limit) < 1:
         p.error("--tail and --limit must be positive")
     if opts.pod and (len(opts.pod) > MAX_PODS or len(opts.pod) != len(set(opts.pod))):
@@ -384,6 +398,9 @@ ON_BAR: dict[str, str] = {
 CLASSIC_PAIRS: dict[tuple[int, int], tuple[int, int]] = {(9, 0): (3, 0), (12, 1): (15, 4)}
 
 ELLIPSIS = "~"  # ASCII on purpose: old Windows console fonts lack many symbols
+
+# An empty first cell with one of these says: this row goes on with the one above. Copying puts it back together.
+JOINTS: dict[str, str] = {"next_word": " ", "same_word": ""}
 
 RGB = [
     "0f141d",  # 0  bg dark slate
@@ -482,6 +499,9 @@ def fit_row(row: list[tuple[str, str]], n: int) -> list[tuple[str, str]]:
     result: list[tuple[str, str]] = []
     remaining = n
     for value, key in row:
+        if key in JOINTS:
+            result.append(("", key))
+            continue
         if remaining <= 0:
             break
         text = clip_text(clean(str(value)).replace("\n", " "), remaining)
@@ -496,28 +516,60 @@ def fit_row(row: list[tuple[str, str]], n: int) -> list[tuple[str, str]]:
     return result
 
 
-def wrap_text(text: str, n: int, hang: bool = False) -> Iterator[str]:
-    """Cut lines into pieces of at most n cells, between words unless that wastes half the width.
+def wrap_text(text: str, n: int, hang: bool = False, first: int = 0) -> Iterator[str]:
+    """Cut lines into pieces of at most n cells, after a space or comma unless that wastes half the width.
 
     With `hang`, the pieces after the first are indented like the line they belong to.
+    `first` is the width of the very first piece, if that has less room.
     """
     width = max(1, n)
     for line in text.split("\n"):
         indent = " " * min(len(line) - len(line.lstrip(" ")), width // 2) if hang else ""
         start, lead = 0, ""
         while True:
-            room = width - len(lead)
+            room, first = first or width - len(lead), 0
             part = clip_text(line[start : start + room], room) or line[start : start + 1]
             end = start + len(part)
-            space = part.rfind(" ") + 1
-            if end < len(line) and line[end] != " " and space > len(part) // 2:
-                end = start + space
+            if end < len(line) and line[end] != " ":
+                cut = part.rfind(" ") + 1
+                if cut <= len(part) // 2:  # JSON and lists of columns have no spaces
+                    cut = max(map(part.rfind, ",;&")) + 1
+                if cut > len(part) // 2:
+                    end = start + cut
             yield lead + line[start:end]
             while hang and end < len(line) and line[end] == " ":
                 end += 1
             if end >= len(line):
                 break
             start, lead = end, indent
+
+
+def flow_text(text: str, n: int, first: int = 0) -> list[tuple[str, str]]:
+    """Wrapped into (piece, joint): the joint tells whether a new word begins here or the last one goes on."""
+    pieces: list[tuple[str, str]] = []
+    space = True
+    for piece in wrap_text(text, n, first=first):
+        joint = "next_word" if space or piece.startswith(" ") else "same_word"
+        space = piece.endswith(" ")
+        if not pieces or piece.strip():
+            pieces.append((piece.strip() if pieces else piece.rstrip(), joint))
+    return pieces
+
+
+def flow_cells(row: list[tuple[str, str]], n: int, first: int = 0) -> list[list[tuple[str, str]]]:
+    """A row wrapped like `flow_text`. The styles stay, also where a word is cut in two."""
+    text = "".join(part for part, _ in row)
+    rows: list[list[tuple[str, str]]] = []
+    start = 0
+    for piece, joint in flow_text(text, n, first):
+        start = text.index(piece, start)
+        cells, at = [("", joint)] if rows else [], 0
+        for part, style in row:
+            cells.append((part[max(0, start - at) : max(0, start + len(piece) - at)], style))
+            at += len(part)
+        rows.append([cell for cell in cells if cell[0] or cell[1] in JOINTS])
+        start += len(piece)
+    return rows
 
 
 def one(text: str, style: str = "text") -> list[tuple[str, str]]:
@@ -748,6 +800,8 @@ class Terminal:
                 pos = self.info[5] | ((self.info[6] + y) << 16)
                 self.win.SetConsoleCursorPosition(self.handle, pos)
                 for value, style in row:
+                    if style in JOINTS:
+                        continue
                     fg, bg = ink_pair(style, truecolor=False)
                     self.win.SetConsoleTextAttribute(self.handle, fg | (bg << 4))
                     cnt = ct.c_ulong()
@@ -755,7 +809,7 @@ class Terminal:
                     self.win.WriteConsoleW(self.handle, ct.c_wchar_p(value), utf16_len, ct.byref(cnt), None)
             else:
                 # Rows stop one cell short to avoid auto-wrap; erase-to-end paints that last column.
-                chunks.append(f"\033[{y + 1};1H" + "".join(CODES[key] + val for val, key in row) + "\033[K")
+                chunks.append(f"\033[{y + 1};1H" + "".join(CODES[key] + val for val, key in row if val) + "\033[K")
         self.old = frame
         if chunks:
             sys.stdout.write("".join(chunks))
@@ -806,7 +860,12 @@ class Terminal:
                 found = word_cells(row, spot[1])
                 self.marked = ((spot[0], found[0]), (spot[0], found[1] - 1)) if found else None
             elif self._clicks > 2:
-                self.marked = (spot[0], 0), (spot[0], self.size()[0] - 1)
+                top = bottom = spot[0]
+                while top and self._joint(top) is not None:
+                    top -= 1
+                while bottom + 1 < len(self.shown) and self._joint(bottom + 1) is not None:
+                    bottom += 1
+                self.marked = (top, 0), (bottom, self.size()[0] - 1)
             self._stale = True
         elif what == "drag" and self._holding and self._clicks == 1 and self.anchor is not None:
             if self.marked or spot != self.anchor:
@@ -819,9 +878,19 @@ class Terminal:
                 self._copy_selection()
         return ""
 
+    def _joint(self, y: int) -> str | None:
+        """What was between this row and the one above before they were wrapped. None if they are two lines."""
+        return JOINTS.get(self.shown[y][0][1]) if self.shown[y] else None
+
     def _copy_selection(self) -> None:
-        rows = ["".join(text for text, _ in row) for row in self.shown]
-        lines = [cut_cells(rows[y], start, end).rstrip() for y, start, end in self._marked_cells()]
+        lines: list[str] = []
+        for y, start, end in self._marked_cells():
+            line = cut_cells("".join(text for text, _ in self.shown[y]), start, end).rstrip()
+            joint = self._joint(y) if lines else None
+            if joint is None:
+                lines.append(line)
+            else:
+                lines[-1] += joint + line.lstrip()
         text = "\n".join(lines).strip("\n") if len(lines) > 1 else lines[0].strip()
         self._mark_until = time.monotonic() + 0.6  # long enough to see what was taken
         self._message_until = time.monotonic() + 3
@@ -1038,8 +1107,8 @@ def clipboard_line() -> str:
     return clean(next((line for line in text.splitlines() if line.strip()), "")).strip()
 
 
-def export_to_file(path_str: str, content: str | bytes) -> tuple[Path, int]:
-    """Write a new file. An existing one is never replaced: the new one gets a number instead."""
+def new_names(path_str: str) -> Iterator[Path]:
+    """The wanted name, then the same with a number: an existing file is never replaced."""
     try:
         wanted = Path(path_str).expanduser()
     except RuntimeError:  # ~name, but there is no such user
@@ -1047,15 +1116,18 @@ def export_to_file(path_str: str, content: str | bytes) -> tuple[Path, int]:
     if not wanted.is_absolute():
         wanted = Path.cwd() / wanted
     wanted.parent.mkdir(parents=True, exist_ok=True)
+    yield wanted
+    for number in itertools.count(2):
+        yield wanted.with_stem(f"{wanted.stem}-{number}")
+
+
+def export_to_file(path_str: str, content: str | bytes) -> tuple[Path, int]:
+    """Write a new file and return its name and size."""
     raw = content.encode("utf-8") if isinstance(content, str) else content
-    target, number = wanted, 2
-    while True:
-        try:
-            with open(target, "xb") as out:
-                out.write(raw)
+    for target in new_names(path_str):
+        with contextlib.suppress(FileExistsError), open(target, "xb") as out:
+            out.write(raw)
             return target, len(raw)
-        except FileExistsError:
-            target, number = wanted.with_stem(f"{wanted.stem}-{number}"), number + 1
 
 
 # ==========================================================================
@@ -1176,7 +1248,6 @@ class Event:
         "num",
         "src",
         "raw",
-        "body",
         "lines",
         "mark",
         "fields",
@@ -1200,7 +1271,6 @@ class Event:
         self.num = num
         self.src = src
         self.raw = line
-        self.body = body
         self.lines = 1
         self.mark = False
         self.fields: dict[str, str] = {}
@@ -1307,8 +1377,15 @@ class Event:
         self._search: str | None = None
         self._verdict: tuple[Filter, bool] | None = None
 
+    @property
+    def body(self) -> str:
+        """The text without the timestamps of oc. Not kept: in a full log that would take 60 MB more."""
+        return "\n".join(split_line(line)[2] for line in self.raw.split("\n"))
+
     def examine(self, text: str) -> None:
-        if PROBLEM.search(text) or FRAME.match(text):
+        low = text.casefold()  # most lines have none of these words, and to look for them is ten times faster
+        hint = "error" in low or "exception" in low or "caused by:" in low or "traceback" in low
+        if hint and PROBLEM.search(text) or FRAME.match(text):
             self.issue = True
             for line in text.splitlines():
                 if EXCLASS.match(line) or line.strip().startswith("Caused by:"):
@@ -1319,7 +1396,6 @@ class Event:
     def append(self, line: str, body: str) -> None:
         self.lines += 1
         self.raw += "\n" + line
-        self.body += "\n" + body
         self.stack += ("\n" if self.stack else "") + body
         self.examine(body)
         self.fields["level"] = self.level
@@ -1343,24 +1419,31 @@ class Event:
 class History:
     """Bounded ring buffer of folded Events per source pod/file."""
 
-    def __init__(self, limit: int = 16000) -> None:
+    def __init__(self, limit: int = 16000, chars: int = MAX_CHARS) -> None:
         self.limit = limit
+        self.chars = chars
         self.rows: collections.OrderedDict[int, Event] = collections.OrderedDict()
         self.last: dict[str, Event] = {}
         self.read_up_to: dict[str, str] = {}  # source -> oc's timestamp of its latest line
+        self.lines: collections.Counter[str] = collections.Counter()  # source -> lines it has sent
         self.size = 0
         self.serial = 0
         self.evicted = 0
         self.splits = 0
+        self.seen = 0  # the latest event that is in the list on screen
+        self.grown: dict[int, tuple[Event, str, bool]] = {}  # got more lines since then -> (event, level, issue) before
 
     def push(self, src: str, raw: str) -> Event | None:
         line, outer, body = split_line(raw)
+        self.lines[src] += 1
         if outer:
             self.read_up_to[src] = outer
         old = self.last.get(src)
         # Keep Logback %wEx blank separators and stack frames attached to parent Event.
         if old and old.num in self.rows and is_continuation_line(body):
             if len(old.raw) + len(line) < MAX_EVENT and old.lines < 2000:
+                if old.num <= self.seen:
+                    self.grown.setdefault(old.num, (old, old.level, old.issue))
                 old.append(line, body)
                 self.size += len(line) + 1
                 self.trim()
@@ -1376,7 +1459,7 @@ class History:
         return e
 
     def trim(self) -> None:
-        while len(self.rows) > self.limit or (self.size > MAX_CHARS and len(self.rows) > 1):
+        while len(self.rows) > self.limit or (self.size > self.chars and len(self.rows) > 1):
             _, e = self.rows.popitem(last=False)
             self.size -= len(e.raw)
             if self.last.get(e.src) is e:
@@ -1469,8 +1552,12 @@ class Filter:
             return False
         if self.yes or self.no:
             s = e.searchable()
-            if not (all(t in s for t in self.yes) and not any(t in s for t in self.no)):
-                return False
+            for t in self.yes:  # not all(...): with 200,000 events the difference can be felt while typing
+                if t not in s:
+                    return False
+            for t in self.no:
+                if t in s:
+                    return False
         if self.yes_re or self.no_re:
             hay = e.src + "\n" + e.raw + ("\n" + e.msg + "\n" + e.stack if e.is_json else "")
             if not all(rx.search(hay) for rx in self.yes_re):
@@ -1678,6 +1765,31 @@ def demo_log_lines(service: str = "directory-api", include_oc_stamp: bool = True
     )
 
 
+def older_demo_lines(count: int) -> Iterator[str]:
+    """What a batch job has written in the hours before `demo_log_lines`: more than one sees at first."""
+    end = datetime.datetime(2026, 12, 26, 3, 10, 12)
+    texts = (
+        ("INFO", "SettlementJob :118", "Batch {n} of 480 started: region=EMEA accounts={k}"),
+        ("DEBUG", "SQL :135", "select s1_0.id,s1_0.account_no,s1_0.amount,s1_0.booked_at,s1_0.currency,s1_0.status from settlement s1_0 "
+         "where s1_0.batch_no={n} and s1_0.status=? order by s1_0.booked_at fetch first {k} rows only"),
+        ("INFO", "BankClient :64", 'POST https://bank.corp.local/api/v2/transfers answered 200 in {k} ms: {{"batch":{n},"accepted":{k},'
+         '"rejected":0,"currency":"EUR","next":{{"batch":{n},"notBefore":"2026-12-26T03:15:00Z"}}}}'),
+        ("INFO", "SettlementJob :154", "Batch {n} done in {k} ms"),
+        ("INFO", "HealthCheck :22", "GET /actuator/health -> Readiness UP"),
+        ("WARN", "AddressBook :87", "Account 47{k} has no address in the directory, so its letter is not sent. It stays in the queue "
+         "and is tried again with the next run at 03:15:00"),
+    )
+    for i in range(count):
+        stamp = (end - datetime.timedelta(seconds=6.5 * (count - i))).isoformat(sep=" ", timespec="milliseconds")
+        n, k = i // 6 % 480 + 1, 211 + i * 37 % 700
+        level, logger, text = texts[i % 6 if i % 6 < 5 or i % 42 == 41 else 4]
+        ids = f"{(i // 6 + 1) * 2654435761 % 16**8:08x}5b1c44d09a7e21f6c3b0d418,{(i + 1) * 2246822519 % 16**8:08x}90ab12cd,scheduler,batch-{n}"
+        yield (
+            f"{stamp.replace(' ', 'T')}Z {stamp} - {level:>5} [batch-worker,{ids}] 1 --- [scheduling-1] "
+            f"com.example.settlement.{logger} : {text.format(n=n, k=k)}"
+        )
+
+
 def read_local_file(name: str, encoding: str) -> Iterator[str]:
     stream = sys.stdin.buffer if name == "-" else open(name, "rb")
     with stream:
@@ -1695,11 +1807,14 @@ def read_local_file(name: str, encoding: str) -> Iterator[str]:
                 yield line
 
 
-def load_offline_history(opts: Any) -> History:
-    h = History(opts.limit)
+def load_offline_history(opts: Any, tell: Callable[[str], None] | None = None) -> History:
+    """Read the local files. `tell` gets something to show meanwhile: 50 MB take some seconds."""
+    h = History(opts.limit, FULL_CHARS)
     for path in ["demo"] if opts.demo else opts.file:
         rows = demo_log_lines("directory-api", include_oc_stamp=False) if opts.demo else read_local_file(path, opts.encoding)
-        for line in rows:
+        for count, line in enumerate(rows):
+            if tell and count % 5000 == 0:
+                tell(f"Reading {path}: {count:,} lines")
             if len(line) >= MAX_EVENT and not line.endswith("\n"):
                 h.splits += 1
             h.push(path, line)
@@ -1991,8 +2106,11 @@ class CommandRecord:
 
     def text(self, leave_out: tuple[str, ...] = ()) -> str:
         """The command line, ready to paste, without the options that begin like `leave_out`."""
-        words = (shell_word(a) for a in self.args if not (leave_out and a.startswith(leave_out)))
-        return clean(" ".join(words)).replace("\n", " ")
+        return " ".join(self.words(leave_out))
+
+    def words(self, leave_out: tuple[str, ...] = ()) -> list[str]:
+        kept = [a for a in self.args if not (leave_out and a.startswith(leave_out))]
+        return [clean(shell_word(a)).replace("\n", " ") for a in kept]
 
     @property
     def brief(self) -> str:
@@ -2132,6 +2250,7 @@ class ContextInfo:
     current: bool = False
     cluster: str = ""
     namespace: str = ""
+    server: str = ""  # the address of the cluster
 
 
 @dataclasses.dataclass
@@ -2888,7 +3007,9 @@ class Feed:
     """Bounded async log feed with backpressure for oc logs or demo streams."""
 
     def __init__(self) -> None:
-        self.events: queue.Queue[tuple[str, str, Any]] = queue.Queue(512)
+        self.events: queue.Queue[tuple[str, str, Any]] = queue.Queue(64)
+        self.behind = False  # there is more than the last `pump` had time for
+        self._incoming = self._arrivals()
         self.ended = threading.Event()
         self.proc: list[subprocess.Popen[bytes]] = []
         self.active: set[str] = set()
@@ -2932,11 +3053,7 @@ class Feed:
         def read_stdout() -> None:
             assert p.stdout is not None
             with p.stdout:
-                while not self.ended.is_set():
-                    raw = p.stdout.readline(MAX_EVENT)
-                    if not raw:
-                        break
-                    self.offer(src, "line", raw.decode("utf-8", "replace"))
+                self.read_lines(src, p.stdout)
             code = p.wait()
             err_thread.join(1)
             self.offer(src, "exit", code)
@@ -2952,6 +3069,33 @@ class Feed:
         threading.Thread(target=read_stdout, daemon=True).start()
         threading.Thread(target=note_end, daemon=True).start()
 
+    def read_lines(self, src: str, stream: io.BufferedReader) -> None:
+        """Hand over what has arrived, all lines at once: one by one takes three times as long."""
+        rest = b""
+        while not self.ended.is_set() and (chunk := stream.read1(65536)):
+            whole, end, rest = (rest + chunk).rpartition(b"\n")
+            if end:
+                self.offer(src, "lines", whole.decode("utf-8", "replace").split("\n"))
+            while len(rest) >= MAX_EVENT:
+                self.offer(src, "part", rest[:MAX_EVENT].decode("utf-8", "replace"))
+                rest = rest[MAX_EVENT:]
+        if rest:
+            self.offer(src, "lines", [rest.decode("utf-8", "replace")])
+
+    def _arrivals(self) -> Iterator[tuple[str, str, Any] | None]:
+        """One line, note or end after the other. None when there is nothing at the moment."""
+        while True:
+            try:
+                src, kind, value = self.events.get_nowait()
+            except queue.Empty:
+                yield None
+                continue
+            if kind == "lines":
+                for line in value:
+                    yield src, "line", line
+            else:
+                yield src, kind, value
+
     def start_synthetic(
         self,
         src: str,
@@ -2964,10 +3108,8 @@ class Feed:
         self.active.add(src)
 
         def run() -> None:
-            for line in initial_lines:
-                if self.ended.is_set():
-                    break
-                self.offer(src, "line", line + "\n")
+            for lines in itertools.batched(initial_lines, 500):
+                self.offer(src, "lines", lines)
             for line in live_lines:
                 if self.ended.wait(live_interval):
                     break
@@ -2979,21 +3121,26 @@ class Feed:
         threading.Thread(target=run, daemon=True).start()
 
     def pump(self, history: History) -> bool:
-        changed = False
-        until = time.monotonic() + 0.055
+        """Take in new lines, but never for so long that a key has to wait. `behind` tells if there are more."""
+        taken = 0
+        until = time.monotonic() + 0.025
+        self.behind = True
         while time.monotonic() < until:
-            try:
-                src, kind, value = self.events.get_nowait()
-            except queue.Empty:
+            arrival = next(self._incoming)
+            if arrival is None and taken > 50:
+                time.sleep(0.001)  # they are pouring in: oc hands over only some lines at a time, above all on Windows
+                continue
+            if arrival is None:
+                self.behind = False
                 break
-            changed = True
-            if kind == "line":
+            src, kind, value = arrival
+            taken += 1
+            if kind in ("line", "part"):
                 if src in self.known_up_to:
                     stamp = OC_STAMP.match(value)  # "Z" would sort after digits
                     if stamp and stamp[1].rstrip("Z") <= self.known_up_to[src].rstrip("Z"):
                         continue
-                if len(value) >= MAX_EVENT and not value.endswith("\n"):
-                    history.splits += 1
+                history.splits += kind == "part"  # longer than any line should be
                 history.push(src, value)
             elif kind == "note":
                 if "previous terminated container" in value:  # not a failure, although oc calls it one
@@ -3003,7 +3150,7 @@ class Feed:
                 self.active.discard(src)
                 if value and not any(err.startswith(src + " | ") for err in self.errors):
                     self.errors.append(f"{src} | oc stopped (exit {value})")
-        return changed
+        return taken > 0
 
     def close(self) -> None:
         self.ended.set()
@@ -3019,6 +3166,67 @@ class Feed:
             except subprocess.TimeoutExpired:
                 p.kill()
                 p.wait()
+
+
+class LogDownload:
+    """A whole log on its way into a new file. oc writes the file itself, so it can be of any size.
+
+    Its name ends in .part until it is complete, so nobody takes half a log for all of it.
+    """
+
+    def __init__(self, wanted: str) -> None:
+        for self.path in new_names(wanted):
+            self.part = self.path.with_name(self.path.name + ".part")
+            if self.path.exists():
+                continue
+            with contextlib.suppress(FileExistsError):
+                self.file = open(self.part, "xb")
+                break
+        self.result, self.error = RUNNING, ""
+        self.stopping = False
+        self.proc: subprocess.Popen[bytes] | None = None
+
+    def start_cmd(self, cmd: list[str], record: CommandRecord, commands: CommandLog) -> None:
+        try:
+            with self.file:
+                self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=self.file, stderr=subprocess.PIPE)
+        except OSError as err:
+            self.finish(str(err))
+            commands.finish(record, FAILED, str(err))
+            raise
+
+        def wait() -> None:
+            _, complaints = self.proc.communicate()
+            code = self.proc.returncode
+            self.finish((clean(complaints.decode("utf-8", "replace")).strip() or f"oc stopped (exit {code})") if code else "")
+            commands.finish(record, self.result, self.error)
+
+        threading.Thread(target=wait, daemon=True).start()
+
+    def stop(self) -> None:
+        self.stopping = True
+        if self.proc is not None and self.result == RUNNING:
+            self.proc.kill()
+
+    def finish(self, error: str = "") -> None:
+        """Give the file its real name. What came before an error is kept, half a log can still help."""
+        stopped = self.stopping
+        try:
+            if stopped or error and not self.size:
+                self.part.unlink()
+            elif not error:
+                self.part.rename(self.path)
+        except OSError as err:  # e.g. a virus scanner looks at it right now
+            error = error or str(err)
+        self.error = "" if stopped else error
+        self.result = STOPPED if stopped else FAILED if error else WORKED
+
+    @property
+    def size(self) -> int:
+        for file in (self.part, self.path):
+            with contextlib.suppress(OSError):
+                return file.stat().st_size
+        return 0
 
 
 def troubled_first(pods: list[PodInfo]) -> list[PodInfo]:
@@ -3188,30 +3396,12 @@ class OcClient:
             args.append(f"--namespace={validate_name(ns, 'namespace')}")
         return args
 
-    def current_context(self) -> str:
-        ctx = self._run(["config", "current-context"]).strip()
-        if not ctx:
-            raise ValueError("No active oc context. Run 'oc login' first.")
-        return ctx
-
-    def current_namespace(self, ctx: str) -> str:
-        out = self._run(
-            ["config", "view", "--minify", f"--context={ctx}", "-o=jsonpath={.contexts[0].context.namespace}"]
-        ).strip()
-        return out or "default"
-
-    def cluster_of(self, ctx: str) -> str:
-        """Name and address of the cluster behind a context, whatever the context is called."""
-        path = "{.contexts[0].context.cluster} {.clusters[0].cluster.server}"
-        try:
-            return self._run(["config", "view", "--minify", *([f"--context={ctx}"] if ctx else []), f"-o=jsonpath={path}"]).strip()
-        except ValueError:
-            return ""
-
     def list_contexts(self) -> list[ContextInfo]:
+        """All that `oc login` has stored: each context with its project and the cluster behind it."""
         raw = self._run(["config", "view", "-o", "json"])
         doc = json.loads(raw)
         cur = str(doc.get("current-context") or "")
+        servers = {c.get("name"): (c.get("cluster") or {}).get("server") for c in doc.get("clusters") or []}
         items: list[ContextInfo] = []
         for entry in doc.get("contexts") or []:
             name = str(entry.get("name") or "")
@@ -3222,6 +3412,7 @@ class OcClient:
                     current=(name == cur),
                     cluster=str(c.get("cluster") or "-"),
                     namespace=str(c.get("namespace") or "default"),
+                    server=str(servers.get(c.get("cluster")) or ""),
                 )
             )
         return sorted(items, key=lambda x: (not x.current, x.name))
@@ -3369,22 +3560,18 @@ class OcClient:
     ) -> None:
         """Let the logs of (pod, container) pairs run into the feed, next to what it already gets.
 
-        `after` is the timestamp of the last known line, to go on with a log that broke off.
+        A `tail` of -1 means all lines. `after` is the timestamp of the last known line, to go on
+        with a log that broke off.
         """
         for pod, container in targets:
-            args = ["oc", "logs", validate_name(pod, "pod")] + self._scope(ctx, ns)
-            args.append("--timestamps=true")
             if after:  # oc counts in whole seconds here; Feed drops what comes twice
-                args.append(f"--since-time={after}")
+                part = f"--since-time={after}"
             elif since:
-                args.append(f"--since={since}")
+                part = f"--since={oc_duration(since)}"
             else:
-                args.append(f"--tail={tail}")
-            if container:
-                args.extend(["-c", validate_name(container, "container")])
-            if previous:
-                args.append("--previous")
-            elif not snapshot:
+                part = f"--tail={tail}"
+            args = self._logs_args(ctx, ns, pod, container, part, previous)
+            if not previous and not snapshot:
                 args.append("--follow")
             src = f"{pod}/{container}" if container else pod
             if after:
@@ -3392,6 +3579,24 @@ class OcClient:
             else:
                 feed.known_up_to.pop(src, None)
             feed.start_cmd(src, args, self.commands)
+
+    def _logs_args(self, ctx: str, ns: str, pod: str, container: str, part: str, previous: bool) -> list[str]:
+        args = ["oc", "logs", validate_name(pod, "pod"), *self._scope(ctx, ns), "--timestamps=true", part]
+        if container:
+            args.extend(["-c", validate_name(container, "container")])
+        return args + ["--previous"] * previous
+
+    def save_log(self, ctx: str, ns: str, pod: str, container: str, path: str, previous: bool = False) -> LogDownload:
+        """Write everything oc has of a log into a file, in the background."""
+        args = self._logs_args(ctx, ns, pod, container, "--tail=-1", previous)
+        record = self.commands.start(args)
+        try:
+            download = LogDownload(path)
+        except (OSError, ValueError) as err:
+            self.commands.finish(record, FAILED, str(err))
+            raise
+        download.start_cmd(args, record, self.commands)
+        return download
 
     def run_exec_shell(self, ctx: str, ns: str, pod: str, container: str = "") -> int:
         args = ["oc", "rsh"] + self._scope(ctx, ns)
@@ -3622,21 +3827,6 @@ class DemoClient:
                 ProjectInfo("payments-prod", "Payments PRODUCTION (Protected)", "Active", "365d"),
             ],
         }
-
-    @noted_like_oc
-    def current_context(self) -> str:
-        return "ocp-nonprod"
-
-    @noted_like_oc
-    def current_namespace(self, ctx: str) -> str:
-        for c in self._contexts:
-            if c.name == ctx:
-                return c.namespace
-        return "payments-sit"
-
-    @noted_like_oc
-    def cluster_of(self, ctx: str) -> str:
-        return next((c.cluster for c in self._contexts if c.name == ctx), "")
 
     @noted_like_oc
     def list_contexts(self) -> list[ContextInfo]:
@@ -4149,6 +4339,24 @@ class DemoClient:
         snapshot: bool = False,
         after: str = "",
     ) -> None:
+        for pod, container in targets:
+            lines, live = self._demo_log(ctx, ns, pod, container)
+            src = f"{pod}/{container}" if container else pod
+            follow = not snapshot and not previous
+            crashes = pod.startswith("payment-gateway") and "prod" not in ns
+            part = lines[-tail:] if tail > 0 else lines
+            feed.start_synthetic(src, part, live if follow else [], 2.8, stay=follow and not crashes)
+
+    @noted_like_oc
+    def save_log(self, ctx: str, ns: str, pod: str, container: str, path: str, previous: bool = False) -> LogDownload:
+        download = LogDownload(path)
+        with download.file as out:
+            out.write("".join(line + "\n" for line in self._demo_log(ctx, ns, pod, container)[0]).encode())
+        download.finish()
+        return download
+
+    def _demo_log(self, ctx: str, ns: str, pod: str, container: str) -> tuple[list[str], list[str]]:
+        """The lines a container has written up to now, and those it is going to write."""
         started = {p.name: p.app for p in self._demo_pods(ctx, ns) if p.born}
 
         def line(seconds: float, level: str, app: str, ids: str, thread: str, logger: str, message: str) -> str:
@@ -4156,36 +4364,28 @@ class DemoClient:
             stamp = when.isoformat(sep=" ", timespec="milliseconds")[:23]
             return f"{stamp.replace(' ', 'T')}Z {stamp} - {level:>5} [{app},{ids}] 1 --- [{thread}] {logger} : {message}"
 
-        for pod, container in targets:
-            app = started.get(pod, "")
-            if container == "istio-proxy":
-                lines = [f'{_iso_ago(m)} [{_iso_ago(m)}] "GET /actuator/health HTTP/1.1" 200 - via_upstream' for m in (3, 2, 1)]
-                live = []
-            elif app and app != "payment-gateway":
-                boot, web = "com.example.Application", "nio-8080-exec-2"
-                ids = "007b4d8dbdf02a280c760f854c7fa991,ee119044aa2109bb,user-7,ord-9988"
-                lines = [
-                    line(-2.9, "INFO", app, ",,,", "main", f"{boot} :28", f"Starting {app} on {pod} with Java 21.0.5"),
-                    line(-1.6, "INFO", app, ",,,", "main", "o.s.b.w.e.tomcat.TomcatWebServer :108", "Tomcat initialized with port 8080 (http)"),
-                    line(-0.8, "INFO", app, ",,,", "main", "com.zaxxer.hikari.HikariDataSource :110", "HikariPool-1 - Start completed"),
-                    line(0, "INFO", app, ",,,", "main", f"{boot} :61", f"Started {app} in 2.91 seconds (process running for 3.34)"),
-                ]
-                live = [
-                    line(2.8, "INFO", app, ",,,", "nio-8080-exec-1", "com.example.HealthCheck :19", "GET /actuator/health -> Readiness UP"),
-                    line(5.6, "INFO", app, ids, web, "com.example.Controller :45", "First live request served on new pod in 18 ms"),
-                    line(8.4, "WARN", app, ids, web, "com.example.CacheClient :91", "Cold cache miss for key staff:42, warming cache"),
-                ]
-            else:
-                lines = list(demo_log_lines(pod, include_oc_stamp=True))
-                app = pod.split("-")[0]
-                live = [
-                    f"2026-12-26T03:10:42.104Z 2026-12-26 03:10:42.104 -  INFO [{app},,,,] 1 --- [nio-8080-exec-4] com.example.HealthCheck :22 : GET /actuator/health -> Readiness UP",
-                    f"2026-12-26T03:10:45.612Z 2026-12-26 03:10:45.612 -  INFO [{app},abf09088a155810b99c4e120f84310aa,de441098bc1100fa,user-2,batch-14] 1 --- [nio-8080-exec-6] com.example.SyncWorker :73 : Heartbeat sync completed ok=120 latencyMs=42",
-                ]
-            src = f"{pod}/{container}" if container else pod
-            follow = not snapshot and not previous
-            crashes = pod.startswith("payment-gateway") and "prod" not in ns
-            feed.start_synthetic(src, lines[-tail:], live if follow else [], 2.8, stay=follow and not crashes)
+        app = started.get(pod, "")
+        if container == "istio-proxy":
+            return [f'{_iso_ago(m)} [{_iso_ago(m)}] "GET /actuator/health HTTP/1.1" 200 - via_upstream' for m in (3, 2, 1)], []
+        if app and app != "payment-gateway":
+            boot, web = "com.example.Application", "nio-8080-exec-2"
+            ids = "007b4d8dbdf02a280c760f854c7fa991,ee119044aa2109bb,user-7,ord-9988"
+            return [
+                line(-2.9, "INFO", app, ",,,", "main", f"{boot} :28", f"Starting {app} on {pod} with Java 21.0.5"),
+                line(-1.6, "INFO", app, ",,,", "main", "o.s.b.w.e.tomcat.TomcatWebServer :108", "Tomcat initialized with port 8080 (http)"),
+                line(-0.8, "INFO", app, ",,,", "main", "com.zaxxer.hikari.HikariDataSource :110", "HikariPool-1 - Start completed"),
+                line(0, "INFO", app, ",,,", "main", f"{boot} :61", f"Started {app} in 2.91 seconds (process running for 3.34)"),
+            ], [
+                line(2.8, "INFO", app, ",,,", "nio-8080-exec-1", "com.example.HealthCheck :19", "GET /actuator/health -> Readiness UP"),
+                line(5.6, "INFO", app, ids, web, "com.example.Controller :45", "First live request served on new pod in 18 ms"),
+                line(8.4, "WARN", app, ids, web, "com.example.CacheClient :91", "Cold cache miss for key staff:42, warming cache"),
+            ]
+        older = older_demo_lines(12000) if pod.startswith("batch-worker") else []
+        app = pod.split("-")[0]
+        return [*older, *demo_log_lines(pod, include_oc_stamp=True)], [
+            f"2026-12-26T03:10:42.104Z 2026-12-26 03:10:42.104 -  INFO [{app},,,,] 1 --- [nio-8080-exec-4] com.example.HealthCheck :22 : GET /actuator/health -> Readiness UP",
+            f"2026-12-26T03:10:45.612Z 2026-12-26 03:10:45.612 -  INFO [{app},abf09088a155810b99c4e120f84310aa,de441098bc1100fa,user-2,batch-14] 1 --- [nio-8080-exec-6] com.example.SyncWorker :73 : Heartbeat sync completed ok=120 latencyMs=42",
+        ]
 
     @noted_like_oc
     def run_exec_shell(self, ctx: str, ns: str, pod: str, container: str = "") -> int:
@@ -4552,16 +4752,34 @@ def fit_command(text: str, room: int) -> str:
     return elide_text(text, room) if text_width(what) < room else elide_text(what, room, 23)
 
 
+def command_lines(record: CommandRecord, room: int) -> list[tuple[str, str]]:
+    """(line, joint) of a command that breaks only between arguments, and never between -c and its value."""
+    parts: list[str] = []
+    for word in record.words():
+        if parts and re.fullmatch(r"-[a-z]", parts[-1]) and not word.startswith("-"):
+            parts[-1] += " " + word
+        else:
+            parts.append(word)
+    lines = [(parts[0], "")]
+    for part in parts[1:]:
+        line, joint = lines[-1]
+        if text_width(line) + 1 + text_width(part) <= room:
+            lines[-1] = f"{line} {part}", joint
+        else:
+            lines += flow_text(part, room)  # cuts it only if it is longer than a whole line
+    return lines
+
+
 def command_rows(records: list[CommandRecord], w: int) -> list[list[tuple[str, str]]]:
     """The last of the oc commands a key press has started, never shortened, and how it ended."""
     last = records[-1]
     more = f"+{len(records) - 1} more  " if len(records) > 1 else ""
     end = f"  {more}{last.took + '  ' if last.took else ''}{last.result} "
-    lines = [line.rstrip() for line in wrap_text(last.text(), max(20, w - 4))]
-    if 3 + text_width(lines[-1]) + len(end) > w:
-        lines.append("")
-    rows = [[(" $ " if i == 0 else "   ", "accent"), (line, "text")] for i, line in enumerate(lines)]
-    rows[-1] += [(" " * (w - 3 - text_width(lines[-1]) - len(end)), "text"), (end, result_style(last.result))]
+    lines = command_lines(last, max(20, w - 4))
+    if 3 + text_width(lines[-1][0]) + len(end) > w:
+        lines.append(("", ""))
+    rows = [[("", joint), (" $ " if i == 0 else "   ", "accent"), (line, "text")] for i, (line, joint) in enumerate(lines)]
+    rows[-1] += [(" " * (w - 3 - text_width(lines[-1][0]) - len(end)), "text"), (end, result_style(last.result))]
     return rows
 
 
@@ -4705,13 +4923,14 @@ def pick_list(
             cursor = 0
 
 
-def prompt_input(term: Terminal, title: str, initial: str = "", hint: str = "") -> str | None:
+def prompt_input(term: Terminal, title: str, initial: str = "", hint: str = "", hint_style: str = "muted") -> str | None:
     """Single-line modal text input."""
     value = initial
     pos = len(value)
     while True:
         w, h = term.size()
-        start = max(0, pos - max(8, w // 2 - 6))
+        # Around the cursor, but no further than to the end: of a long file name one wants to see all that fits.
+        start = max(0, min(pos - max(8, w // 2 - 6), len(value) + 5 - w))
         row: list[tuple[str, str]] = [
             (" > ", "accent"),
             (value[start:pos], "white"),
@@ -4723,7 +4942,7 @@ def prompt_input(term: Terminal, title: str, initial: str = "", hint: str = "") 
             [],
             row,
             [],
-            one("  " + hint, "muted"),
+            one("  " + hint, hint_style),
             one("  Enter confirm    Ctrl+U clear    Esc cancel", "accent"),
         ]
         frame += [[]] * max(0, h - len(frame))
@@ -4984,6 +5203,8 @@ Resource Views (Deployments, Pods, ... and any type from :types)
   s               Shell Exec into Pod container (oc rsh, then back here)
   F               Port-Forward Pod or Service (manage tunnels in :pf)
   r               Force refresh now (tables auto-refresh every 5s)
+  Grey rows       From your last visit, until the new ones are here.
+                  Restart and delete wait for the new ones
   Ctrl+D          Delete Pod (asks first) / Stop active Port-Forward
 
 The oc Commands behind Your Keys (:commands)
@@ -5036,8 +5257,12 @@ Java / Spring Boot Log View
   a               Reveal surrounding events (Esc restores filtered view)
   [ / ]           Jump to previous / next issue
   b / B           Bookmark event / View bookmarks
+  z               Show long messages completely / one line per event again
+  F               The full log: all lines oc has, not only the last 2000.
+                  Shown here, or saved to a file (one or all pods)
   Space           Pause / resume live log stream (backpressure reaches oc)
-  w / v / f / c   Time window / Previous logs / Reload / Switch container
+  w / v / f / c   Time window, e.g. 2h or 1d / Previous logs / Reload /
+                  Switch container
   y / T / Y       Copy event / Copy traceId / Copy all filtered events
   Ctrl+S or W     Export all filtered logs directly to a local .log file
   x / !           Clear all filters / Source & oc diagnostics
@@ -5314,12 +5539,13 @@ def table_header(layout: list[tuple[Column, int]]) -> list[tuple[str, str]]:
 
 
 def table_row(
-    item: Any, layout: list[tuple[Column, int]], tc: TableContext, *, active: bool, marked: bool, pointer: str
+    item: Any, layout: list[tuple[Column, int]], tc: TableContext, *, active: bool, marked: bool, pointer: str, old: bool = False
 ) -> list[tuple[str, str]]:
     base = "focus" if active else "text"
     row = [(f"{pointer if active else ' '}{'*' if marked else ' '} ", "bar_warn" if active and marked else "WARN" if marked else base)]
     for col, width in layout:
         text, style = col.cell(item, tc)
+        style = "muted" if old else style  # a red or green from some time ago would look like news
         text = col.shorten(text, width) if col.shorten else elide_text(text, width, col.tail)
         row.append((text, ON_BAR.get(style, style) if active else style))
         row.append((" " * (width - text_width(text) + COLUMN_GAP), base))
@@ -5339,10 +5565,23 @@ def row_key(item: Any) -> Any:
 # Module: log_view.py
 # ==========================================================================
 
+BY_TIME = operator.attrgetter("order", "num")
+WRAP_INDENT = 6
+
+
 def short_pod_names(pods: list[str]) -> list[str]:
     """Drop the prefix all pods share; what is left (blue/green, pod hash) tells them apart."""
     cut = os.path.commonprefix(pods).rfind("-") + 1 if len(pods) > 1 else 0
     return [p[cut:] for p in pods]
+
+
+def source_name(target: tuple[str, str]) -> str:
+    """What `Event.src` is for a (pod, container)."""
+    return "/".join(filter(None, target))
+
+
+def size_words(size: int) -> str:
+    return f"{size:,} bytes" if size < 100_000 else f"{size / 1e6:,.1f} MB"
 
 
 class PodFollower:
@@ -5483,9 +5722,16 @@ class LogView:
         self.read_at: dict[str, float] = {}  # pod -> when that was
         self.previous = bool(opts.previous)
         self.since = str(opts.since or "")
+        self.full = False  # every line oc has was asked for, not only the last ones
+        self.whole: bool | None = None  # are they all here? None as long as it is too early to tell
+        self.came_from: tuple[list[tuple[str, str]], PodFollower | None, str, str, bool] | None = None  # before `F`
+        self._wanted: Event | None = None  # select it again as soon as it has arrived
+        self._arrived = 0.0  # when the last line came in
+        self._old_until = ""  # lines from before this moment were there already when we asked
         self.paused = False
         self.follow = not local_mode
         self.merge_sort = False
+        self.wrap = False  # show long messages completely, on as many rows as they need
         self.selected = 0
         self.top = 0
         self.index = 0
@@ -5493,11 +5739,15 @@ class LogView:
         self.nums: list[int] = []
         self.counts: collections.Counter[str] = collections.Counter()
         self.issues = 0
-        self.changed = True
+        self.changed = True  # the list has to be made again
+        self.fresh = False  # only new lines have to be added to it
+        self._by_time = False  # how the list is sorted now
         self._news = False  # lines have come in that are not on screen yet
         self._next_update = 0.0
         self._strip_height = (0, 1)  # window width, rows
+        self._page = 20  # events on screen
         self.search_bar: InlineInput | None = None
+        self.wait_for: Callable[[str, Callable[[], Any]], Any] = lambda what, job: job()  # the App has a better one
 
     def close(self) -> None:
         self.follower = None
@@ -5514,15 +5764,17 @@ class LogView:
         source_label: str = "",
         keep_filters: bool = False,
         follower: PodFollower | None = None,
+        full: bool = False,
     ) -> None:
         # All pods share one buffer: with many of them, each gets a smaller part of it. Otherwise
         # the pods that answer last would push the log of the first ones out again.
         pods_expected = max(1, len(targets), follower.desired if follower else 0)
-        tail = max(1, min(self.opts.tail, self.opts.limit // min(pods_expected, MAX_PODS)))
+        tail = -1 if full else max(1, min(self.opts.tail, self.opts.limit // min(pods_expected, MAX_PODS)))
+        since = "" if full else self.since
         new_feed = Feed()
         try:
             client.read_logs(
-                new_feed, ctx, ns, targets, tail=tail, since=self.since, previous=previous, snapshot=self.opts.snapshot
+                new_feed, ctx, ns, targets, tail=tail, since=since, previous=previous, snapshot=self.opts.snapshot
             )
         except BaseException:
             new_feed.close()
@@ -5532,7 +5784,7 @@ class LogView:
         self.ctx = ctx
         self.ns = ns
         self.targets = list(targets)
-        self.tail = tail
+        self.tail, self.full = tail, full
         self.follower = follower
         self.restarts = {p.name: follower.restarts(p) for p in follower.pods} if follower else {}
         self.read_at = {pod: time.monotonic() for pod, _ in targets}
@@ -5540,7 +5792,10 @@ class LogView:
         self._tag_pods()
         self.source_label = source_label
         self.previous = previous
-        self.hist = History(self.opts.limit)
+        roomy = full or bool(since)  # who asks for more than the last lines gets the room for them
+        self.hist = History(max(self.opts.limit, FULL_EVENTS), FULL_CHARS) if roomy else History(self.opts.limit, MAX_CHARS)
+        self._wait_for_the_end()
+        self._wanted = None
         self.selected = self.top = self.index = 0
         self.follow = not previous and not self.opts.snapshot
         self.paused = False
@@ -5548,6 +5803,7 @@ class LogView:
         self.changed = True
         if not keep_filters:
             self.back = []
+            self.came_from = None
             noise = list(self.user_cfg.get("noise_patterns") or [])
             self.filters = Filter(
                 self.opts.search,
@@ -5561,6 +5817,7 @@ class LogView:
         client: OcClient | DemoClient,
         targets: list[tuple[str, str]] | None = None,
         previous: bool | None = None,
+        full: bool | None = None,
     ) -> None:
         """Read the same pods again, e.g. with another time window. The filters stay."""
         self.connect(
@@ -5572,7 +5829,53 @@ class LogView:
             source_label=self.source_label,
             keep_filters=True,
             follower=self.follower,
+            full=self.full if full is None else full,
         )
+
+    def _wait_for_the_end(self) -> None:
+        """oc has been asked for old lines; `tick` finds out when all of them are here."""
+        self.whole, self._arrived = None, time.monotonic()
+        # Two minutes less, because the clocks of the cluster and of this computer can differ.
+        now = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=2)
+        self._old_until = now.isoformat()
+
+    @property
+    def loading(self) -> bool:
+        """More than the last lines was asked for, and what has come in so far is still old."""
+        newest = max(self.hist.read_up_to.values(), default="")
+        return (self.full or bool(self.since)) and self.whole is None and newest < self._old_until
+
+    def _open_full(self, client: OcClient | DemoClient, target: tuple[str, str]) -> str:
+        """Every line of one pod, instead of the last ones of it or of several pods."""
+        alone = len(self.targets) == 1 and not self.follower
+        before = self.came_from if alone else (self.targets, self.follower, self.source_label, self.since, self.previous)
+        reading = None if self.follow or not self.items else self.items[self.index]
+        self.connect(
+            client, self.ctx, self.ns, [target], previous=self.previous, source_label=target[0], keep_filters=True, full=True
+        )
+        self.came_from = before
+        if reading:
+            self.follow, self._wanted = False, reading
+        return "Reading everything oc has of this log. g goes to its first line, G to its end."
+
+    def _go_back(self, client: OcClient | DemoClient) -> str:
+        """From the full log of one pod to what was here before it."""
+        assert self.came_from is not None
+        targets, follower, label, self.since, previous = self.came_from
+        self.connect(
+            client, self.ctx, self.ns, targets, previous=previous, source_label=label, keep_filters=True, follower=follower
+        )
+        self.came_from = None
+        return f"Back to the log of {label}"
+
+    def _select_wanted(self) -> None:
+        e = self._wanted
+        if e is not None and self.hist.read_up_to.get(e.src, "").rstrip("Z") >= e.oc_time.rstrip("Z"):
+            self._wanted = None
+            for same in reversed(self.hist.rows.values()):
+                if (same.src, same.oc_time) == (e.src, e.oc_time):
+                    self.selected = same.num
+                    return
 
     def _tag_pods(self) -> None:
         # Pods that are gone keep their tag, because their events are still on screen.
@@ -5620,6 +5923,7 @@ class LogView:
                     tail=self.tail, since=self.since, snapshot=self.opts.snapshot, after=after,
                 )
             self.restarts[pod.name], self.read_at[pod.name] = restarts, time.monotonic()
+            self._wait_for_the_end()
             self._forget_errors("/".join(source))  # it is mended now, or oc will complain again
             if not known:
                 self.targets.append(source)
@@ -5654,10 +5958,26 @@ class LogView:
 
         if not self.paused and self.feed.pump(self.hist):
             self._news = True
+            self._arrived = time.monotonic()
+        elif not self.paused and self.whole is None and (time.monotonic() - self._arrived > 2 or not self.feed.active):
+            # oc sends what it has without a pause. So this is the end, or lines are missing.
+            counts = [self.hist.lines[source_name(t)] for t in self.targets] or [0]
+            if min(counts) and not self.feed.errors:
+                self.whole = self.full or not self.since and max(counts) < self.tail
+                dirty = True
         if self._news and time.monotonic() >= self._next_update:
             self._news = False
-            self.changed = dirty = True
+            self.fresh = dirty = True
         return dirty, notice
+
+    @property
+    def behind(self) -> bool:
+        """More lines are waiting already, so waiting for a key now would only make loading slower."""
+        return self.feed.behind and not self.paused
+
+    def drawn(self, seconds: float) -> None:
+        """New lines get a fifth of the time, the rest is for the keys and for reading more of them."""
+        self._next_update = time.monotonic() + min(4 * seconds, 1.0)
 
     def select_filter(self, new_filt: Filter, reset: bool = False) -> None:
         if reset:
@@ -5669,34 +5989,88 @@ class LogView:
         self.changed = True
 
     def update(self) -> None:
-        if not self.changed:
+        if not (self.changed or self.fresh):
             return
-        started = time.perf_counter()
-        rows = self.hist.rows.values()
-        self.items = [e for e in rows if self.filters.accepts(e)]
-        if (self.filters.trace or self.merge_sort) and not self.local:
-            self.items.sort(key=operator.attrgetter("order", "num"))
-        self.nums = [e.num for e in self.items]
+        before = self.index
+        if self.changed:
+            self._make_list()
+        else:
+            self._add_to_list()
+        self.hist.seen = self.hist.serial
+        self.hist.grown.clear()
+        self._select_wanted()
         if self.items:
-            if self.follow:
-                self.index = len(self.items) - 1
-            elif self.selected in self.nums:
-                self.index = self.nums.index(self.selected)
-            elif self.filters.trace:
-                self.index = 0
-            else:
-                self.index = min(len(self.items) - 1, bisect.bisect_left(self.nums, self.selected))
-            self.selected = self.nums[self.index]
+            at = len(self.items) - 1 if self.follow else self._index_of(self.selected)
+            if at < 0 and self.filters.trace:
+                at = 0
+            elif at < 0:
+                at = min(len(self.items) - 1, bisect.bisect_left(self.nums, self.selected))
+            elif not (self.changed or self.follow):
+                self.top += at - before  # lines above it have gone or joined, but what one reads stands still
+            self.index, self.selected = at, self.nums[at]
         else:
             self.index = 0
+        self.changed = self.fresh = False
+
+    def _make_list(self) -> None:
+        self.items = [e for e in self.hist.rows.values() if self.filters.accepts(e)]
+        self._by_time = bool(self.filters.trace or self.merge_sort) and not self.local
+        if self._by_time:
+            self.items.sort(key=BY_TIME)
+        self.nums = [e.num for e in self.items]
         self.counts = collections.Counter(e.level for e in self.items)
         self.issues = sum(1 for e in self.items if e.issue)
-        self.changed = False
-        # Many pods fill the buffer and never stop. New lines get a fifth of the time, the rest is for the keys.
-        took = time.perf_counter() - started
-        self._next_update = time.monotonic() + (4 * took if took > 0.005 else 0.0)
+
+    def _add_to_list(self) -> None:
+        """The same as `_make_list` after new lines, but a full log would take 50 times as long there."""
+        rows = self.hist.rows
+        for e, level, issue in self.hist.grown.values():  # with more lines it may match the filter now, or no more
+            at = self._place_of(e)
+            if at < len(self.items) and self.items[at] is e:
+                del self.items[at], self.nums[at]
+                self.counts[level] -= 1
+                self.issues -= issue
+            self._add(e)
+        oldest = next(iter(rows), self.hist.serial + 1)
+        if self._by_time:
+            gone = [e for e in self.items if e.num < oldest]
+            if gone:
+                self.items = [e for e in self.items if e.num >= oldest]
+                self.nums = [e.num for e in self.items]
+        else:
+            count = bisect.bisect_left(self.nums, oldest)
+            gone = self.items[:count]
+            del self.items[:count], self.nums[:count]
+        for e in gone:
+            self.counts[e.level] -= 1
+            self.issues -= e.issue
+        new = list(itertools.takewhile(lambda num: num > self.hist.seen, reversed(rows)))
+        for num in reversed(new):
+            self._add(rows[num])
+
+    def _add(self, e: Event) -> None:
+        if self.filters.accepts(e):
+            at = self._place_of(e)
+            self.items.insert(at, e)
+            self.nums.insert(at, e.num)
+            self.counts[e.level] += 1
+            self.issues += e.issue
+
+    def _place_of(self, e: Event) -> int:
+        """Where in the list the event is, or would have to be."""
+        if self._by_time:
+            return bisect.bisect_left(self.items, BY_TIME(e), key=BY_TIME)
+        return bisect.bisect_left(self.nums, e.num)
+
+    def _index_of(self, num: int) -> int:
+        """Where in the list the event with this number is, -1 if it is not there."""
+        if self._by_time:
+            return self.nums.index(num) if num in self.nums else -1
+        at = bisect.bisect_left(self.nums, num)
+        return at if at < len(self.nums) and self.nums[at] == num else -1
 
     def move(self, pos: int) -> None:
+        self._wanted = None
         if self.items:
             self.index = max(0, min(pos, len(self.items) - 1))
             self.selected = self.items[self.index].num
@@ -5711,8 +6085,50 @@ class LogView:
             "trace": 8 if w >= 140 else 0,
         }
 
-    def _row(self, e: Event, w: int, active: bool, cols: dict[str, int]) -> list[tuple[str, str]]:
+    def _rows(self, e: Event, w: int, active: bool, cols: dict[str, int], limit: int) -> list[list[tuple[str, str]]]:
+        """One event on screen: one row, or with `wrap` all that its message needs, up to `limit`."""
+        base = "focus" if active else "text"
+        lead = self._lead_cells(e, active, cols)
+        room = max(1, w - sum(text_width(text) for text, _ in lead))
+        most = limit * w if self.wrap else w + 1  # more cannot be seen, and a message can have 250,000 characters
+        text = clean(self._shown_text(e, room)[:most])
+
+        def styled(line: str) -> list[tuple[str, str]]:
+            return highlight_text(line, self.filters.yes, base, self.filters.yes_re)
+
+        if not self.wrap:
+            # A cut must be visible: "latencyMs=4" would be a wrong number, "latencyMs=~" is none.
+            return [lead + styled(elide_text(text, room)) + [("", base)]]
+        rows: list[list[tuple[str, str]]] = []
+        for line in text.split("\n"):
+            for cells in flow_cells(styled(line), w - WRAP_INDENT - 1, 0 if rows else room - 1):
+                joint = [cells.pop(0)] if not cells[0][0] else []
+                rows.append(joint + [(" " * WRAP_INDENT, base), *cells, ("", base)] if rows else lead + cells + [("", base)])
+        if len(rows) > limit:
+            rows[limit - 1][-1:] = [(ELLIPSIS, base)]
+        return rows[:limit]
+
+    def _shown_text(self, e: Event, room: int) -> str:
+        """The message, or the line with the words one has searched if they are not in it."""
         filt = self.filters
+        summary = e.msg if self.wrap else e.msg.split("\n", 1)[0]
+        if not (filt.yes or filt.yes_re):
+            return summary
+        found_str = next((tok for tok in filt.yes if tok in summary.casefold()), None)
+        if not found_str and not any(rx.search(summary) for rx in filt.yes_re):
+            for line in (e.cause + "\n" + e.stack + "\n" + e.raw).splitlines():
+                if any(tok in line.casefold() for tok in filt.yes) or any(rx.search(line) for rx in filt.yes_re):
+                    summary = line.strip()
+                    found_str = next((tok for tok in filt.yes if tok in summary.casefold()), None)
+                    break
+        if found_str and not self.wrap:
+            offset = summary.casefold().find(found_str)
+            if offset > max(12, room - 1 - len(found_str)):
+                summary = "... " + summary[max(0, offset - 10) :]
+        return summary
+
+    def _lead_cells(self, e: Event, active: bool, cols: dict[str, int]) -> list[tuple[str, str]]:
+        """The columns before the message."""
         base = "focus" if active else "text"
         second = "bar_muted" if active else "muted"
         level_style = e.level if e.level in INK else base
@@ -5732,32 +6148,51 @@ class LogView:
         if cols["trace"]:
             cells.append((" " + (e.trace[:8] or "-").ljust(8), second))
         flag = f"+{e.lines - 1:<3}" if e.lines > 1 else ("+S  " if e.stack else "    ")
-        cells.append((" " + flag + " ", second))
+        return cells + [(" " + flag + " ", second)]
 
-        room = max(1, w - sum(text_width(text) for text, _ in cells))
-        summary = e.msg.split("\n", 1)[0]
-        if filt.yes or filt.yes_re:
-            found_str = next((tok for tok in filt.yes if tok in summary.casefold()), None)
-            found_rx = next((rx for rx in filt.yes_re if rx.search(summary)), None)
-            if not found_str and not found_rx:
-                for line in (e.cause + "\n" + e.stack + "\n" + e.raw).splitlines():
-                    if any(tok in line.casefold() for tok in filt.yes) or any(rx.search(line) for rx in filt.yes_re):
-                        summary = line.strip()
-                        found_str = next((tok for tok in filt.yes if tok in summary.casefold()), None)
-                        break
-            if found_str:
-                offset = summary.casefold().find(found_str)
-                if offset > max(12, room - 1 - len(found_str)):
-                    summary = "... " + summary[max(0, offset - 10) :]
-        # A cut must be visible: "latencyMs=4" would be a wrong number, "latencyMs=~" is none.
-        cells.extend(highlight_text(elide_text(clean(summary), room), filt.yes, base, filt.yes_re))
-        cells.append(("", base))
-        return cells
+    def _body(self, w: int, height: int, cols: dict[str, int]) -> list[list[tuple[str, str]]]:
+        """The events that fit on screen from `top` on. Moves `top` so that the selected one is among them."""
+        built: dict[int, list[list[tuple[str, str]]]] = {}
+
+        def rows(at: int) -> list[list[tuple[str, str]]]:
+            if at not in built:
+                built[at] = self._rows(self.items[at], w, at == self.index, cols, height)
+            return built[at]
+
+        def tall(at: int) -> int:
+            return len(rows(at)) if self.wrap else 1
+
+        def fill_up(end: int, room: int) -> int:
+            """The first event from which all up to `end` fit into the room."""
+            while end and (room := room - tall(end - 1)) >= 0:
+                end -= 1
+            return end
+
+        if not self.items:
+            return []
+        room, at = height, self.top
+        while at <= self.index and room >= 0:
+            room -= tall(at)
+            at += 1
+        if self.index < self.top or room < 0:
+            self.top = fill_up(self.index, min(height // 2, height - tall(self.index)))
+        self.top = min(self.top, fill_up(len(self.items), height))
+
+        body: list[list[tuple[str, str]]] = []
+        at = self.top
+        while at < len(self.items) and len(body) < height:
+            body += rows(at)
+            at += 1
+        self._page = at - self.top
+        if self.top and len(body) < height:  # the end of the list belongs to the end of the screen
+            body = rows(self.top - 1)[len(body) - height :] + body
+        return body[:height]
 
     def source_cells(self) -> list[tuple[str, str]]:
         """Where the log comes from. A narrow window cuts the end, so what matters most is first."""
         if self.local:
-            return [(", ".join(self.opts.file or ["demo"]), "muted")]
+            missing = self._range() if self.hist.evicted else ""
+            return [(", ".join(self.opts.file or ["demo"]), "muted"), (missing, "WARN")]
         cells: list[tuple[str, str]] = []
         if self.follower and not self.previous:
             cells = [(self.follower.summary(len(self.targets)), "accent"), self.follower.trouble()]
@@ -5765,15 +6200,29 @@ class LogView:
             cells = [(f"{len(self.targets)} pods", "accent")]
         elif self.targets:
             cells = [(self.targets[0][0], "muted")]
+        if self.targets:
+            cells.append((self._range(), "WARN" if self.hist.evicted else "muted"))
         containers = dict.fromkeys(container for _, container in self.targets if container)
         if containers:
             cells.append(("container " + ", ".join(containers), "muted"))
-        if self.targets:
-            each = " per pod" if len(self.targets) > 1 else ""
-            cells.append((f"since {self.since}" if self.since else f"last {self.tail} lines{each}", "muted"))
-            if self.merge_sort and len(self.pod_tags) > 1:
-                cells.append(("sorted by time", "muted"))
+        if self.targets and self.merge_sort and len(self.pod_tags) > 1:
+            cells.append(("sorted by time", "muted"))
         return [cell for cell in cells if cell[0]] or [("No pod chosen: press Esc, then Enter on one", "muted")]
+
+    def _range(self) -> str:
+        """Which part of the log is here."""
+        first = next(iter(self.hist.rows.values()), None)
+        # Several pods have begun at different times.
+        date = re.search(r"\d\d-\d\d[T ]\d\d:\d\d", first.stamp) if first and len(self.targets) < 2 else None
+        begin = f"from {date[0].replace('T', ' ')}" if date else ""
+        if self.hist.evicted:
+            return (begin + ", " if begin else "") + f"{self.hist.evicted:,} older dropped"
+        if self.full or self.whole:
+            return "all oc has" + (f", {begin}" if begin else "")
+        if self.since:
+            return f"since {self.since}"
+        each = " per pod" if len(self.targets) > 1 else ""
+        return f"last {self.tail} lines{each}, F for all"
 
     def render(
         self,
@@ -5793,14 +6242,16 @@ class LogView:
             return [one("Enlarge terminal to at least 54 x 12. Press q to quit.", "WARN")]
 
         live = bool(self.feed.active)
-        reading = sum("/".join(target) in self.feed.active for target in self.targets)
-        tones = {"LIVE": "bar_ok", "ROLLOUT": "pill", "PAUSED": "pill", "PREVIOUS": "bar_warn", "STOPPED": "bar_warn"}
+        reading = sum(source_name(target) in self.feed.active for target in self.targets)
+        tones = {"LIVE": "bar_ok", "ROLLOUT": "pill", "PAUSED": "pill", "LOADING": "pill", "PREVIOUS": "bar_warn", "STOPPED": "bar_warn"}
         restarting = self.follower is not None and self.follower.restarting and not self.previous
         state = (
             "PAUSED"
             if self.paused
             else "ROLLOUT"
             if restarting
+            else "LOADING"
+            if live and self.loading
             else "PREVIOUS"
             if self.previous
             else ("LIVE" if not self.opts.snapshot else "READING")
@@ -5849,6 +6300,8 @@ class LogView:
             ("i", "MDC"),
             ("h", "Noise"),
             ("w", "Since"),
+            ("F", "Full log"),
+            ("z", "Wrap"),
             ("v", "Prev"),
             ("Ctrl+S", "Export"),
             (":", "Menu"),
@@ -5893,15 +6346,10 @@ class LogView:
                 col_hdr += title.ljust(cols[key] + 1)
         frame.append(one(col_hdr + " STK  MESSAGE", "colhead"))
 
-        # Diagnostics / notice line, or the keys the header has no room for
-        diag = ""
-        if self.hist.evicted:
-            diag += f"{self.hist.evicted} expired  "
-        if self.hist.splits:
-            diag += f"{self.hist.splits} split  "
+        # Notice line, or the keys the header has no room for
         foot_msg = notice or (("! " + self.feed.errors[-1]) if self.feed.errors else "")
-        if diag or foot_msg:
-            footer = message_rows(diag + foot_msg, "WARN", w)
+        if foot_msg:
+            footer = message_rows(foot_msg, "WARN", w)
         else:
             keys = ["Space pause", "g/G top/tail", "[ ] prev/next issue", "a context", "b/B bookmark", "m merge-sort", "y/T/Y copy", "! diag"]
             footer = [one("  " + fit_words(keys, w - 2), "muted")]
@@ -5913,12 +6361,7 @@ class LogView:
         strip_rows += [[]] * (self._strip_height[1] - len(strip_rows))
         footer_rows = len(strip_rows) + len(footer)
         body_h = max(1, h - len(frame) - footer_rows)
-        self.top = max(0, min(self.top, max(0, len(self.items) - body_h)))
-        if not (self.top <= self.index < self.top + body_h):
-            self.top = max(0, min(self.index - body_h // 2, max(0, len(self.items) - body_h)))
-
-        for j in range(self.top, min(len(self.items), self.top + body_h)):
-            frame.append(self._row(self.items[j], w, j == self.index, cols))
+        frame += self._body(w, body_h, cols)
 
         if not self.items:
             if self.follower and not self.previous and not self.targets:
@@ -6069,6 +6512,88 @@ class LogView:
         path, nbytes = export_to_file(fname, payload)
         return f"Exported {len(self.items)} events ({nbytes:,} bytes) -> {path}"
 
+    def _full_log(self, term: Terminal, client: OcClient | DemoClient, e: Event | None) -> str:
+        """`F`: everything oc has, on screen or as a file."""
+        target = next((t for t in self.targets if e and source_name(t) == e.src), None if e else self.targets[0])
+        rows: list[tuple[str, str]] = []
+        if target and not (self.full and self.whole and not self.hist.evicted):
+            rows.append(("Show it here, and go on with new lines", "show"))
+        if target:
+            rows.append(("Save it to a file, however long it is", "save"))
+        if len(self.targets) > 1:
+            count = len(self.targets)
+            rows.append((f"Save the logs of {'both' if count == 2 else f'all {count}'} pods, one file for each", "all"))
+        if not rows:
+            return f"{e.src.partition('/')[0]} is gone, and its log with it."
+        what = pick_list(
+            term,
+            f"Full log of {target[0]}" if target else "Full log",
+            rows,
+            hint="oc has only a pod's newest log file. Older lines may be in Kibana or Splunk.",
+        )
+        if what == "show":
+            return self._open_full(client, target)
+        return self._save_full(term, client, [target] if what == "save" else self.targets) if what else ""
+
+    def _save_full(self, term: Terminal, client: OcClient | DemoClient, targets: list[tuple[str, str]]) -> str:
+        """A file for each pod. Nothing else can be done meanwhile, but oc is as fast as it can be."""
+        several = len(targets) > 1
+        label = self.source_label if several else targets[0][0]
+        name = "".join(c if c.isalnum() or c in "-_" else "_" for c in label) + ("-previous" if self.previous else "")
+        path = prompt_input(
+            term,
+            f"Save {len(targets)} full logs to a new folder" if several else f"Save the full log of {label}",
+            f"{name}-{time.strftime('%Y%m%d-%H%M%S')}" + ("" if several else ".log"),
+            "Logs can hold passwords and personal data. Delete the file when you are done.",
+            hint_style="WARN",
+        )
+        if not path:
+            return ""
+        if several:
+            for folder in new_names(path):
+                with contextlib.suppress(FileExistsError):
+                    folder.mkdir()
+                    break
+        downloads: list[LogDownload] = []
+        try:
+            for pod, container in targets:
+                file = str(folder / f"{pod}.log") if several else path
+                downloads.append(client.save_log(self.ctx, self.ns, pod, container, file, previous=self.previous))
+            self._show_progress(term, label, downloads)
+        finally:  # also after an error: no oc may go on writing that nobody knows of
+            for d in downloads:
+                d.stop()
+        saved = [d for d in downloads if d.result == WORKED]
+        failed = [(pod, d) for (pod, _), d in zip(targets, downloads) if d.result == FAILED]
+        where = str(folder if several else downloads[0].path)
+        if several and not saved:
+            with contextlib.suppress(OSError):  # not empty
+                folder.rmdir()
+        if len(saved) == len(downloads):
+            return f"Saved {size_words(sum(d.size for d in saved))} -> {where}"
+        result = f"{len(saved)} of {len(downloads)} logs are in {where}" if saved else "Nothing is complete" if failed else "Nothing is saved"
+        if not failed:
+            return f"Stopped. {result}"
+        pod, first = failed[0]
+        more = f"{len(failed)} failed, see :commands. " if len(failed) > 1 else ""
+        kept = f" What had come is in {first.part.name}" if first.size else ""
+        return f"{result}. {more}{pod}: {first.error}.{kept}"
+
+    def _show_progress(self, term: Terminal, label: str, downloads: list[LogDownload]) -> None:
+        begun = time.monotonic()
+        while any(d.result == RUNNING for d in downloads):
+            _, h = term.size()
+            frame: list[list[tuple[str, str]]] = [[(" SAVING ", "pill"), (f"  Full log of {label}  ", "bar"), ("", "bar")], []]
+            for d in downloads[: h - 5]:
+                state = {RUNNING: "", WORKED: "done"}.get(d.result, d.result)
+                frame.append([(f"  {size_words(d.size):>14}   ", "white"), (f"{state:<8}", result_style(d.result)), (d.path.name, "text")])
+            total = f"{size_words(sum(d.size for d in downloads))} in {time.monotonic() - begun:.0f} s"
+            frame += [[], [(f"  {total}   ", "accent"), ("Esc stops it and deletes what is not complete.", "muted")]]
+            term.draw(frame + [[]] * (h - len(frame)))
+            if term.key(0.2) == "esc":
+                for d in downloads:
+                    d.stop()
+
     def handle_key(
         self,
         k: str,
@@ -6100,6 +6625,7 @@ class LogView:
                     self.changed = True
             return "", ""
 
+        self.update()  # the last key may have changed the list, and it is not drawn after every key
         e = self.items[self.index] if self.items else None
         f = self.filters
 
@@ -6121,6 +6647,8 @@ class LogView:
             if f.query or f.mode != "ALL" or f.trace or f.group:
                 self.select_filter(Filter(hide_noise=f.hide_noise, noise_patterns=f.noise_patterns), reset=True)
                 return "", "Cleared filters (press Esc again to go back)"
+            if self.came_from and client:
+                return "", self._go_back(client)
             return "back", ""
 
         if k == "x":
@@ -6146,6 +6674,10 @@ class LogView:
             new_state = not f.hide_noise
             self.select_filter(f.with_noise(new_state))
             return "", ("Hiding health/noise logs" if new_state else "Showing all logs (noise included)")
+
+        if k == "z":
+            self.wrap = not self.wrap
+            return "", ("Long messages are shown completely (z: one line each)" if self.wrap else "One line per event")
 
         if k == "m":
             self.merge_sort = not self.merge_sort
@@ -6214,14 +6746,14 @@ class LogView:
             return "", "No further issues in this direction"
 
         if k in ("up", "down", "j", "k", "pgup", "pgdn", "home", "end", "g", "G"):
-            body_h = max(1, term.size()[1] - 10)
+            page = max(1, self._page - 2)
             delta = {
                 "up": -1,
                 "down": 1,
                 "k": -1,
                 "j": 1,
-                "pgup": -body_h,
-                "pgdn": body_h,
+                "pgup": -page,
+                "pgdn": page,
                 "home": -len(self.items),
                 "end": len(self.items),
                 "g": -len(self.items),
@@ -6271,7 +6803,8 @@ class LogView:
                 f"Source:   {self.source_label or '-'}   {'   '.join(text for text, _ in self.source_cells())}",
                 f"Context:  {self.ctx or '-'}",
                 f"Project:  {self.ns or '-'}",
-                f"Buffer:   {len(self.hist.rows)} events retained, {self.hist.evicted} expired, {self.hist.splits} split",
+                f"Here:     {len(self.hist.rows):,} events of at most {self.hist.limit:,}. Older ones dropped: {self.hist.evicted:,}. "
+                f"Lines longer than {MAX_EVENT:,} characters, shown in parts: {self.hist.splits}",
                 "",
                 "=== TARGETS ===",
             ]
@@ -6283,7 +6816,7 @@ class LogView:
             return "", ""
 
         if self.local or client is None:
-            if k in ("v", "f", "w", "c"):
+            if k in ("v", "f", "w", "c", "F"):
                 return "", "Offline file mode — cluster stream controls disabled."
             return "", ""
 
@@ -6297,6 +6830,9 @@ class LogView:
             self.reconnect(client, targets, previous=not self.previous)
             return "", ("Showing --previous crashed container logs" if self.previous else "Switched back to current logs")
 
+        if k == "F" and self.targets:
+            return "", self._full_log(term, client, e)
+
         if k == "f" and self.targets:
             self.reconnect(client)
             return "", "Reloaded log stream"
@@ -6306,17 +6842,21 @@ class LogView:
                 term,
                 "Log Time Window (--since)",
                 self.since,
-                "e.g. 15m, 1h, 30s, or blank to use --tail. Setting --since lifts the --tail cap!",
+                "e.g. 30s, 15m, 2h or 1d. Leave it empty for the last lines only.",
             )
             if win is not None:
                 self.since = duration(win)
-                self.reconnect(client)
-                return "", (f"Loaded logs since {self.since} (no --tail cap)" if self.since else f"Using --tail={self.tail}")
+                self.reconnect(client, full=False)
+                return "", (f"Reading the last {self.since}" if self.since else f"Reading the last {self.tail} lines")
             return "", ""
 
         if k == "c" and self.targets:
             names = {pod for pod, _ in self.targets}
-            pods = [p for p in client.list_pods(self.ctx, self.ns) if p.name in names]
+            known = self.follower.pods if self.follower else None
+            pods = known or self.wait_for("Looking up the containers", lambda: client.list_pods(self.ctx, self.ns))
+            if pods is None:
+                return "", ""
+            pods = [p for p in pods if p.name in names]
             containers = list(dict.fromkeys(c for p in pods for c in p.containers + p.init_containers))
             if len(containers) <= 1:
                 return "", "There is only one container." if containers else "The pods are gone. Press Esc to go back."
@@ -6336,6 +6876,10 @@ class LogView:
 # Module: app.py
 # ==========================================================================
 
+TOO_OLD = "These rows are too old for that."
+KEPT_ROWS = 5000  # each pod brings its whole JSON along, about 30 KB of memory
+
+
 @dataclasses.dataclass
 class ViewState:
     kind: str  # one of VIEW_NAMES, or any other resource type oc knows
@@ -6347,6 +6891,7 @@ class ViewState:
     top: int = 0
     marked: set[str] = dataclasses.field(default_factory=set)
     rows: list[Any] = dataclasses.field(default_factory=list)  # last known rows, for coming back
+    rows_at: float = 0.0  # when oc gave them
 
 
 class App:
@@ -6364,7 +6909,7 @@ class App:
 
         self.ctx = ""
         self.ns = ""
-        self._clusters: dict[str, str] = {}  # context -> the cluster behind it
+        self.contexts: dict[str, ContextInfo] = {}  # by name, as `oc login` has stored them
         self.readonly = bool(opts.readonly or self.user_cfg.get("readonly", False))
         self.allow_prod_writes = bool(opts.allow_prod_writes)
         self.refresh_seconds = (
@@ -6378,7 +6923,10 @@ class App:
         self.view_stack: list[ViewState] = []
 
         # LogView instance (reused across switches so active stream persists if desired)
-        init_hist = load_offline_history(opts) if self.local_file_mode else None
+        def tell(text: str) -> None:
+            term.draw([[(" LOGSCOPE ", "tag"), (f"  {text}", "bar"), ("", "bar")]])
+
+        init_hist = load_offline_history(opts, tell) if self.local_file_mode else None
         self.log_view = LogView(opts, self.user_cfg, local_mode=self.local_file_mode, initial_history=init_hist)
 
         # Inline input bars
@@ -6394,8 +6942,11 @@ class App:
         self.syncing = False
         self._fetch_token = 0
         self._fetch_lock = threading.Lock()
-        self._pending_result: tuple[int, str, list[Any], str] | None = None
+        self._pending_result: tuple[int, str, list[Any], str, float] | None = None
         self._last_refresh = 0.0
+        self._known: dict[tuple[str, ...], tuple[list[Any], float]] = {}  # rows of earlier tables, to open them at once
+        self.waiting = ""  # for what, while `_wait_for` does
+        self.log_view.wait_for = self._wait_for
 
         # Transient toast notice
         self.notice = ""
@@ -6409,10 +6960,8 @@ class App:
     def is_prod(self) -> bool:
         if self.local_file_mode or self.client is None:
             return False
-        if self.ctx not in self._clusters:
-            with in_background():
-                self._clusters[self.ctx] = self.client.cluster_of(self.ctx)
-        return is_prod_target(self.ctx, self.ns, self.user_cfg, self._clusters[self.ctx])
+        here = self.contexts.get(self.ctx)
+        return is_prod_target(self.ctx, self.ns, self.user_cfg, f"{here.cluster} {here.server}" if here else "")
 
     @property
     def favorites(self) -> list[str]:
@@ -6423,14 +6972,49 @@ class App:
         self.notice_expiry = time.monotonic() + secs
 
     def active_notice(self) -> str:
-        return self.notice if (self.notice and time.monotonic() < self.notice_expiry) else ""
+        return self.waiting or (self.notice if (self.notice and time.monotonic() < self.notice_expiry) else "")
+
+    def _wait_for(self, what: str, job: Callable[[], Any], stoppable: bool = True) -> Any:
+        """The answer of oc, without a frozen screen until it is here. None if Esc was pressed instead."""
+        assert self.client is not None
+        answer: list[Any] = []
+        step = self.client.commands.step
+
+        def work() -> None:
+            with in_background(False, step):
+                try:
+                    answer.append(job())
+                except Exception as err:
+                    answer.append(err)
+
+        begun, typed = time.monotonic(), []
+        worker = threading.Thread(target=work, daemon=True)
+        worker.start()
+        worker.join(0.3)  # mostly it is here before one could read that it is not
+        try:
+            while worker.is_alive():
+                self.waiting = f"{what}, {time.monotonic() - begun:.0f} s" + ("   Esc stops waiting" if stoppable else "")
+                self.render()
+                k = self.term.key()
+                self._consume_fetch()  # of a refresh that was on its way: what is on screen is not older than it says
+                if k == "esc" and stoppable:
+                    return None
+                if k and k != "esc":
+                    typed.append(k)
+        finally:
+            self.waiting = ""
+        self.term.queued += typed  # they were meant for what opens now
+        if isinstance(answer[0], Exception):
+            raise answer[0]
+        return answer[0]
 
     def _check_write_allowed(self, action_name: str) -> bool:
         if self.readonly:
             self.note(f"Blocked '{action_name}': Read-only mode is ON (press Ctrl+R to toggle).")
             return False
-        if not self._clusters.get(self.ctx):
-            self._clusters.pop(self.ctx, None)  # oc gave no answer before, so ask again before changing anything
+        if self.ctx not in self.contexts:  # never change a cluster without knowing which one it is
+            with in_background():
+                self._read_contexts()
         if self.is_prod and not self.allow_prod_writes:
             self.note(
                 f"Blocked '{action_name}': {self.ns} on {split_context(self.ctx)[1]} is PROD. "
@@ -6446,6 +7030,11 @@ class App:
         ctx = os.environ.get(f"LOGSCOPE_{key}_CONTEXT") or str(prof.get("context") or "")
         return ns, ctx
 
+    def _read_contexts(self) -> dict[str, ContextInfo]:
+        assert self.client is not None
+        self.contexts = {c.name: c for c in self.client.list_contexts()}
+        return self.contexts
+
     def start(self) -> bool:
         if self.local_file_mode:
             self.view = ViewState("logs", label="local file")
@@ -6458,29 +7047,31 @@ class App:
                 one("  Checking active oc context & project...", "accent"),
             ]
         )
-        with in_background():
-            self.ctx = self.opts.context or self.client.current_context()
+        self.ctx, self.ns = self.opts.context or "", self.opts.namespace or ""
         if self.opts.env:
-            prof_ns, prof_ctx = self._resolve_profile(self.opts.env)
-            if prof_ctx:
-                self.ctx = prof_ctx
-            if prof_ns:
-                self.ns = prof_ns
-            else:
-                ans = prompt_input(
-                    self.term,
-                    f"{self.opts.env} namespace",
-                    "",
-                    f"Context {self.ctx} | Save permanently in ~/.logscope.json",
-                )
-                if not ans:
-                    return False
-                self.ns = validate_name(ans, "namespace")
-        elif self.opts.namespace:
-            self.ns = validate_name(self.opts.namespace, "namespace")
-        else:
-            with in_background():
-                self.ns = self.client.current_namespace(self.ctx)
+            self.ns, self.ctx = self._resolve_profile(self.opts.env)
+        if self.ns:
+            validate_name(self.ns, "namespace")
+        # oc knows the current context and project, so the first table need not wait for their names. These two
+        # tables load again by themselves, should somebody change the project in this very moment.
+        early = self.view.kind in ("pods", "deployments") and not self.opts.pod and not (self.opts.env and not self.ns)
+        if early:
+            self.trigger_refresh(clear_rows=True)
+        with in_background():
+            self._read_contexts()
+        here = self.contexts.get(self.ctx) if self.ctx else next((c for c in self.contexts.values() if c.current), None)
+        if here is None and self.ctx:
+            raise ValueError(f"There is no context '{self.ctx}'. This shows all of them: oc config get-contexts")
+        if here is None:
+            raise ValueError("No active oc context. Run 'oc login' first.")
+        self.ctx = here.name
+        if self.opts.env and not self.ns:
+            hint = f"Context {self.ctx} | Save permanently in ~/.logscope.json"
+            ans = prompt_input(self.term, f"{self.opts.env} namespace", "", hint)
+            if not ans:
+                return False
+            self.ns = validate_name(ans, "namespace")
+        self.ns = self.ns or here.namespace
 
         if self.is_demo and not self.favorites:
             self.user_cfg["favorites"] = ["payments-sit", "payments-uat", "payments-prod"]
@@ -6515,7 +7106,8 @@ class App:
                 ":types shows everything else.",
                 secs=7.0,
             )
-        self.trigger_refresh(clear_rows=True)
+        if not early:
+            self.trigger_refresh(clear_rows=True)
         return True
 
     def push_view(self, new_view: ViewState) -> None:
@@ -6528,6 +7120,7 @@ class App:
         self.table_filter_bar = None
         if new_view.rows:  # they came with the table before, like the values of a secret
             self.rows, self.table_error, self.syncing = new_view.rows, "", False
+            new_view.rows_at = self.view_stack[-1].rows_at
             self._fetch_token += 1
         elif new_view.kind != "logs":
             self.trigger_refresh(clear_rows=True)
@@ -6569,7 +7162,7 @@ class App:
             return
 
         if clear_rows:
-            self.rows = []
+            self.rows, self.view.rows_at = self._known.get(self._table_name(), ([], 0.0))
             self.table_error = ""
         self._fetch_token += 1
         token = self._fetch_token
@@ -6623,7 +7216,7 @@ class App:
             with self._fetch_lock:
                 # A slow, outdated fetch must not replace a newer result nobody has read yet.
                 if token == self._fetch_token:
-                    self._pending_result = (token, kind, data, err)
+                    self._pending_result = (token, kind, data, err, time.monotonic())
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -6633,10 +7226,12 @@ class App:
             self._pending_result = None
         if res is None:
             return False
-        token, kind, data, err = res
+        token, kind, data, err, at = res
         if token != self._fetch_token or kind != self.view.kind:
             return False
         self.syncing = False
+        if self.notice.startswith(TOO_OLD):
+            self.notice = ""  # not any more
         if "resource type" in err and kind not in TABLE_COLUMNS and self.view_stack:
             self.pop_view(by_itself=True)
             self.note(f"There is no type '{kind}' here. Type :types to see them all.")
@@ -6644,7 +7239,30 @@ class App:
         self.table_error = err
         if not err:
             self._replace_rows(data)
+            self.view.rows_at = at  # not now: they may have waited behind an open text for minutes
+            if kind not in ("secrets", "secret values"):  # passwords stay in memory only while one can go back to them
+                self._known.pop(self._table_name(), None)
+                self._known[self._table_name()] = data, at
+            while len(self._known) > 1 and sum(len(rows) for rows, _ in self._known.values()) > KEPT_ROWS:
+                del self._known[next(iter(self._known))]  # the one that was loaded the longest time ago
         return True
+
+    def _table_name(self) -> tuple[str, ...]:
+        return self.ctx, self.ns, self.view.kind, self.view.selector, self.view.obj_filter
+
+    @property
+    def old_rows(self) -> str:
+        """How old the rows are, if they are from an earlier visit or oc does not answer. Otherwise empty."""
+        age = time.monotonic() - self.view.rows_at
+        usual = self.refresh_seconds + 10  # as old as rows get between two refreshes, also when oc is slow for once
+        return age_words(int(age)) if self.rows and (self.syncing or self.table_error) and age > usual else ""
+
+    def _too_old_to_change(self) -> bool:
+        """Restart and delete only what is known to be there now."""
+        old = bool(self.old_rows)
+        if old:
+            self.note(f"{TOO_OLD} " + ("Try again when the new ones are here." if self.syncing else "Press r to load new ones first."))
+        return old
 
     def _replace_rows(self, data: list[Any]) -> None:
         """Swap in fresh rows and keep the cursor on the same object, not the same line number."""
@@ -6794,6 +7412,7 @@ class App:
             self.view.cursor = max(0, min(self.view.cursor, len(filtered) - 1))
         else:
             self.view.cursor = 0
+        old = self.old_rows
 
         crumb_parts = [v.kind for v in self.view_stack[-2:]] + [
             self.view.kind + (f"({self.view.label})" if self.view.label else "")
@@ -6837,14 +7456,13 @@ class App:
             elif self.view.kind == "events" and self.view.obj_filter:
                 scope_txt = f"   object: {self.view.obj_filter}"
             about = "" if query or scope_txt else VIEW_NOTES.get(self.view.kind) or type_note(self.view.kind)
-            frame.append(
-                [
-                    (" / ", "tag"),
-                    (f" /{query}" if query else " no filter", "white" if query else "muted"),
-                    (scope_txt, "accent"),
-                    (f"   {self.view.kind}: {about}" if about else "", "muted"),
-                ]
-            )
+            strip = [(" / ", "tag"), (f" /{query}" if query else " no filter", "white" if query else "muted")]
+            if old:
+                more = "New ones could not be loaded." if self.table_error else "Loading new ones..."
+                strip.append((f"   These rows are {old} old. {more}", "WARN"))
+            else:
+                strip += [(scope_txt, "accent"), (f"   {self.view.kind}: {about}" if about else "", "muted")]
+            frame.append(strip)
 
         tc = TableContext(self.ctx, self.ns, tuple(self.favorites))
         layout = self._table_layout(tc, w)
@@ -6867,7 +7485,7 @@ class App:
         for idx in range(self.view.top, min(len(filtered), self.view.top + body_h)):
             item = filtered[idx]
             active, marked = idx == self.view.cursor, row_key(item) in self.view.marked
-            frame.append(table_row(item, layout, tc, active=active, marked=marked, pointer=self.term.pointer))
+            frame.append(table_row(item, layout, tc, active=active, marked=marked, pointer=self.term.pointer, old=bool(old)))
 
         if not filtered:
             if self.table_error:
@@ -6921,7 +7539,7 @@ class App:
                 return False
             self.log_view.since = duration(arg)
             if self.log_view.targets and self.client:  # also from a table: the log must be what it says it is
-                self.log_view.reconnect(self.client)
+                self.log_view.reconnect(self.client, full=False)
             self.note(f"Log time window set to --since={self.log_view.since or '(off -> --tail)'}")
             return False
         if cmd == "projects" and arg:
@@ -6938,8 +7556,11 @@ class App:
             if self.local_file_mode or self.client is None:
                 self.note("Offline file mode cannot switch contexts.")
                 return False
-            self.ctx = arg
-            self.ns = self.client.current_namespace(self.ctx)
+            if self._wait_for("Reading the contexts of oc", self._read_contexts) is None:
+                return False
+            if arg not in self.contexts:
+                raise ValueError(f"There is no context '{arg}'. :ctx shows all of them.")
+            self.ctx, self.ns = arg, self.contexts[arg].namespace
             self.view_stack.clear()
             self.view = ViewState("pods")
             self.trigger_refresh(clear_rows=True)
@@ -7023,20 +7644,16 @@ class App:
             self.note(f"{mode.upper()} is not available for {self.view.kind}.")
             return
         name = item.name
-        self.term.draw([[(" LOADING ", "pill"), (f"  Fetching {mode} for {res_kind}/{name}...", "bar"), ("", "bar")]])
-        if mode in ("describe", "yaml"):
-            if mode == "describe":
-                txt = self.client.describe(self.ctx, self.ns, res_kind, name)
-                options = {"default_filename": f"{name}-describe.txt"}
-            else:
-                txt = self.client.get_yaml(self.ctx, self.ns, res_kind, name)
-                options = {"default_filename": f"{name}.yaml", "syntax": "yaml"}
-            title = f"{'YAML' if mode == 'yaml' else 'Describe'} {res_kind}/{name}"
-            hidden = hide_secret_values(txt) if res_kind.partition(".")[0] in ("secret", "secrets") else txt
-            self._show_text(title, hidden, txt, **options)
-        elif mode == "env":
-            txt = self.client.get_env_spec(self.ctx, self.ns, res_kind, name)
-            show_text_viewer(self.term, f"Env & Spec {res_kind}/{name}", txt, default_filename=f"{name}-env.txt")
+        ask, title, options = {
+            "describe": (self.client.describe, "Describe", {"default_filename": f"{name}-describe.txt"}),
+            "yaml": (self.client.get_yaml, "YAML", {"default_filename": f"{name}.yaml", "syntax": "yaml"}),
+            "env": (self.client.get_env_spec, "Env & Spec", {"default_filename": f"{name}-env.txt"}),
+        }[mode]
+        txt = self._wait_for(f"{title} {res_kind}/{name}", lambda: ask(self.ctx, self.ns, res_kind, name))
+        if txt is None:
+            return
+        hidden = hide_secret_values(txt) if res_kind.partition(".")[0] in ("secret", "secrets") else txt
+        self._show_text(f"{title} {res_kind}/{name}", hidden, txt, **options)
 
     def _show_text(self, title: str, text: str, other: str, **options: Any) -> None:
         """Text viewer; x switches between `text` and `other`, one of which has the values hidden."""
@@ -7079,7 +7696,7 @@ class App:
         name = f"{self.view.label}-{item.name.lstrip('.')}"
         ending = "" if "." in item.name or item.text is None else ".txt"
         warning = "The file is not protected: delete it when you are done."
-        path = prompt_input(self.term, f"Save {item.name} to a file", name + ending, warning)
+        path = prompt_input(self.term, f"Save {item.name} to a file", name + ending, warning, hint_style="WARN")
         if not path:
             return ""
         saved, size = export_to_file(path, item.raw)
@@ -7097,11 +7714,12 @@ class App:
         if self.client is None or kind in VIEW_NOTES:
             self.note(VIEW_NOTES.get(kind, ""))
             return
-        self.term.draw([[(" LOADING ", "pill"), (f"  Fetching the description of {kind}...", "bar"), ("", "bar")]])
         try:
-            official = self.client.explain(self.ctx, kind)
+            official = self._wait_for(f"What is this? {kind}", lambda: self.client.explain(self.ctx, kind))
         except ValueError as err:
             official = str(err)
+        if official is None:
+            return
         note = type_note(kind)
         text = (f"=== IN SHORT ===\n{note}.\n\n" if note else "") + f"=== FROM THE CLUSTER ===\n{official}"
         show_text_viewer(self.term, f"What is this? {kind}", text, default_filename=f"{kind}-explained.txt")
@@ -7259,8 +7877,8 @@ class App:
         # Enter: drill-down or inspect
         if k == "enter":
             if isinstance(item, ContextInfo) and self.client:
-                self.ctx = item.name
-                self.ns = item.namespace or self.client.current_namespace(self.ctx)
+                self.contexts[item.name] = item
+                self.ctx, self.ns = item.name, item.namespace
                 self.view_stack.clear()
                 self.view = ViewState("pods")
                 self.trigger_refresh(clear_rows=True)
@@ -7329,18 +7947,21 @@ class App:
                 chosen = [p for p in self.rows if isinstance(p, PodInfo) and p.name in self.view.marked] or [item]
                 self._open_pods_logs(chosen, previous=prev)
             elif isinstance(item, DeploymentInfo) and self.client:
-                self.term.draw([[(" LOADING ", "pill"), (f"  Finding pods for deploy/{item.name}...", "bar"), ("", "bar")]])
-                pods = self.client.list_pods(self.ctx, self.ns, item.selector_expr)
-                if not pods:
+                pods = self._wait_for(
+                    f"Looking up the pods of {item.name}", lambda: self.client.list_pods(self.ctx, self.ns, item.selector_expr)
+                )
+                if pods is None:
+                    pass
+                elif not pods:
                     self.note(f"No pods found for deployment/{item.name} ({item.selector_expr}).")
                 elif prev and not any(p.restarts_of(p.containers[0]) for p in pods if p.containers):
                     self.note(f"No pod of {item.name} has crashed, so there is no earlier log.")
                 else:
                     self._open_deployment_logs(item, pods, previous=prev)
             elif self.view.kind == "top" and self.client:
-                self._open_pods_logs(
-                    [p for p in self.client.list_pods(self.ctx, self.ns) if p.name == item.name], previous=prev
-                )
+                pods = self._wait_for(f"Looking up {item.name}", lambda: self.client.list_pods(self.ctx, self.ns))
+                if pods is not None:
+                    self._open_pods_logs([p for p in pods if p.name == item.name], previous=prev)
             return False
 
         # Describe / YAML / Env & Spec
@@ -7422,7 +8043,7 @@ class App:
 
         # Rollout Restart + Auto-Watch New Pod Startup Logs
         if k == "R" and isinstance(item, DeploymentInfo) and self.client:
-            if not self._check_write_allowed("Rollout Restart"):
+            if self._too_old_to_change() or not self._check_write_allowed("Rollout Restart"):
                 return False
             if item.desired == 0:
                 self.note(f"{item.name} is scaled to 0: there is no pod to restart.")
@@ -7444,8 +8065,12 @@ class App:
             if not ok:
                 self.note("Rollout restart cancelled.")
                 return False
-            pods = self.client.list_pods(self.ctx, self.ns, item.selector_expr)
-            res_msg = self.client.rollout_restart(self.ctx, self.ns, item.name)
+
+            def restart() -> tuple[list[PodInfo], str]:
+                pods = self.client.list_pods(self.ctx, self.ns, item.selector_expr)
+                return pods, self.client.rollout_restart(self.ctx, self.ns, item.name)
+
+            pods, res_msg = self._wait_for(f"Restarting {item.name}", restart, stoppable=False)
             self._open_deployment_logs(item, pods, restart=True)
             self.note(res_msg)
             return False
@@ -7458,7 +8083,7 @@ class App:
                 self.note(f"Stopped Port-Forward #{item.entry_id}")
                 return False
             if isinstance(item, PodInfo) and self.client:
-                if not self._check_write_allowed("Delete Pod"):
+                if self._too_old_to_change() or not self._check_write_allowed("Delete Pod"):
                     return False
                 ok = confirm_action(
                     self.term,
@@ -7471,7 +8096,8 @@ class App:
                     confirm_word="yes",
                 )
                 if ok:
-                    msg = self.client.delete_pod(self.ctx, self.ns, item.name)
+                    delete = lambda: self.client.delete_pod(self.ctx, self.ns, item.name)
+                    msg = self._wait_for(f"Deleting {item.name}", delete, stoppable=False)
                     self.view.marked.discard(item.name)
                     self.trigger_refresh(clear_rows=False, by_itself=True)
                     self.note(msg)
@@ -7522,7 +8148,7 @@ class App:
                 return False
             action, notice = self.log_view.handle_key(k, self.term, self.client)
             if notice:
-                self.note(notice)
+                self.note(notice, secs=max(4.0, len(notice) / 12))
             if action == "quit":
                 return True
             if action == "back":
@@ -7577,12 +8203,15 @@ class App:
 
                 size = self.term.size()
                 if dirty or size != last_size:
+                    begun = time.monotonic()
                     self.render()
+                    self.log_view.drawn(time.monotonic() - begun)
                     last_size = size
                     dirty = False
 
-                k = self.term.key(0.06)
-                if k:
+                k = self.term.key(0.0 if self.view.kind == "logs" and self.log_view.behind else 0.06)
+                until = time.monotonic() + 0.1
+                while k:
                     dirty = True
                     try:
                         if self.handle_key(k):
@@ -7591,6 +8220,8 @@ class App:
                         self.note(str(err), secs=5.0)
                         if self.view.kind == "logs":
                             self.log_view.feed.errors.append(str(err))
+                    # Draw once for all the keys that have come meanwhile, or a slow console falls behind.
+                    k = self.term.key(0.0) if time.monotonic() < until else ""
         finally:
             self.log_view.close()
             self.pf_manager.stop_all()
@@ -7604,8 +8235,10 @@ def main(argv: list[str] | None = None) -> None:
         for e in h.rows.values():
             if filt.accepts(e):
                 print(e.raw)
-        if h.evicted or h.splits:
-            print(f"Buffer: {h.evicted} events expired, {h.splits} chunks split.", file=sys.stderr)
+        if h.evicted:
+            print(f"The oldest {h.evicted:,} events are missing. A higher --limit keeps them.", file=sys.stderr)
+        if h.splits:
+            print(f"Lines too long to keep in one piece: {h.splits}.", file=sys.stderr)
         return
 
     if not sys.stdin.isatty() or not sys.stdout.isatty():
